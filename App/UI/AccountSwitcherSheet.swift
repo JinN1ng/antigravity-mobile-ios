@@ -294,15 +294,51 @@ struct AccountSwitcherSheet: View {
                 let countdown = tracker.formattedCountdown(at: now)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Circle()
-                            .fill(quotaStatusColor(for: effectivePercent))
-                            .frame(width: 8, height: 8)
+                    HStack(spacing: 6) {
+                        if let pct = effectivePercent {
+                            Text("\(pct)%")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(palette.primaryText)
+                                .lineLimit(1)
 
-                        Text(tracker.compactBadgeText(at: now))
-                            .font(.subheadline.weight(.semibold).monospacedDigit())
-                            .foregroundStyle(palette.primaryText)
-                            .lineLimit(1)
+                            Text(tracker.planTier.shortLabel)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.secondaryText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(palette.secondarySurface, in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(palette.outline, lineWidth: 0.5)
+                                )
+                                .lineLimit(1)
+
+                            if let countdown {
+                                Text("\(countdown) 后刷新")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(palette.secondaryText)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                        } else {
+                            Text(tracker.planTier.shortLabel)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.primaryText)
+                                .lineLimit(1)
+
+                            if let countdown {
+                                Text("\(countdown) 后刷新")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(palette.secondaryText)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            } else {
+                                Text("未记录")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                        }
 
                         Spacer(minLength: 4)
 
@@ -311,14 +347,19 @@ struct AccountSwitcherSheet: View {
                                 Button {
                                     resetQuotaToFull()
                                 } label: {
-                                    Text("重置 100%")
+                                    Text("重置")
                                         .font(.caption2.weight(.semibold))
                                         .foregroundStyle(palette.accent)
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 4)
                                         .background(palette.secondarySurface, in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(palette.outline, lineWidth: 0.5)
+                                        )
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel("重置额度为 100%")
                             }
 
                             Button {
@@ -333,10 +374,41 @@ struct AccountSwitcherSheet: View {
                                         countdown != nil ? palette.tonalHighlight : palette.secondarySurface,
                                         in: Capsule()
                                     )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                countdown != nil ? palette.accent.opacity(0.45) : palette.outline,
+                                                lineWidth: 0.5
+                                            )
+                                    )
                             }
                             .buttonStyle(.plain)
                         }
                     }
+
+                    GeometryReader { proxy in
+                        let fraction = quotaBarFraction(for: effectivePercent)
+                        let fillWidth = proxy.size.width * fraction
+
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(
+                                    colorScheme == .dark
+                                        ? Color.white.opacity(0.10)
+                                        : Color.black.opacity(0.08)
+                                )
+
+                            if fillWidth > 0 {
+                                Capsule()
+                                    .fill(quotaBarGradient(for: effectivePercent))
+                                    .opacity(effectivePercent == nil ? 0.45 : 1.0)
+                                    .frame(width: max(fillWidth, 4))
+                            }
+                        }
+                        .clipShape(Capsule())
+                    }
+                    .frame(height: 4)
+                    .animation(.easeOut(duration: 0.25), value: effectivePercent)
 
                     HStack(spacing: 6) {
                         ForEach(AccountPlanTier.allCases) { tier in
@@ -352,6 +424,13 @@ struct AccountSwitcherSheet: View {
                                     .background(
                                         isSelected ? palette.tonalHighlight : palette.secondarySurface,
                                         in: Capsule()
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(
+                                                isSelected ? palette.accent.opacity(0.45) : palette.outline,
+                                                lineWidth: 0.5
+                                            )
                                     )
                             }
                             .buttonStyle(.plain)
@@ -372,6 +451,13 @@ struct AccountSwitcherSheet: View {
                                     .background(
                                         isSelected ? palette.tonalHighlight : palette.secondarySurface,
                                         in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(
+                                                isSelected ? palette.accent.opacity(0.45) : palette.outline,
+                                                lineWidth: 0.5
+                                            )
                                     )
                             }
                             .buttonStyle(.plain)
@@ -486,11 +572,25 @@ struct AccountSwitcherSheet: View {
         .accessibilityLabel(title)
     }
 
-    private func quotaStatusColor(for percent: Int?) -> Color {
-        guard let percent else { return palette.successAccent }
-        if percent >= 50 { return palette.successAccent }
-        if percent >= 20 { return Color(hex: AntigravityTheme.BrandHex.yellow) }
-        return palette.errorAccent
+    private func quotaBarFraction(for percent: Int?) -> CGFloat {
+        guard let percent else { return 1.0 }
+        return CGFloat(min(max(percent, 0), 100)) / 100.0
+    }
+
+    private func quotaBarGradient(for percent: Int?) -> LinearGradient {
+        let colors: [Color]
+        if let percent, percent < 20 {
+            let coral = colorScheme == .dark ? Color(hex: "#F2B8B5") : Color(hex: "#B3261E")
+            colors = [coral, coral.opacity(0.82)]
+        } else if let percent, percent < 50 {
+            let amber = colorScheme == .dark ? Color(hex: "#FDD663") : Color(hex: "#B06000")
+            colors = [amber, amber.opacity(0.84)]
+        } else {
+            colors = colorScheme == .dark
+                ? [Color(hex: AntigravityTheme.BrandHex.blue), Color(hex: AntigravityTheme.DarkHex.primary)]
+                : [Color(hex: AntigravityTheme.LightHex.primary), Color(hex: AntigravityTheme.BrandHex.blue)]
+        }
+        return LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
     }
 
     private func updatePlanTier(_ tier: AccountPlanTier) {

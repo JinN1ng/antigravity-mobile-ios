@@ -10,7 +10,7 @@ enum AppChromeStyle: String, CaseIterable, Identifiable, Sendable {
     var displayTitle: String {
         switch self {
         case .floatingOrb:
-            return "悬浮窗"
+            return "侧边把手"
         case .minimalBar:
             return "极简顶栏"
         }
@@ -18,16 +18,25 @@ enum AppChromeStyle: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct MainBrowserView: View {
-    private static let orbSize: CGFloat = 44
-    private static let capsuleHeight: CGFloat = 38
-    private static let orbEdgeInset: CGFloat = 12
-    private static let orbTapThreshold: CGFloat = 8
-    private static let orbMinVerticalRatio: Double = 0.14
-    private static let orbMaxVerticalRatio: Double = 0.82
-    private static let orbDefaultVerticalRatio: Double = 0.72
+    private static let dockTuckVisualWidth: CGFloat = 6
+    private static let dockTuckVisualHeight: CGFloat = 38
+    private static let dockTuckHitWidth: CGFloat = 28
+    private static let dockTuckHitHeight: CGFloat = 56
+    private static let dockExpandedCapsuleHeight: CGFloat = 30
+    private static let dockExpandedHitVerticalPadding: CGFloat = 7
+    private static let dockExpandedHitHeight: CGFloat = dockExpandedCapsuleHeight + dockExpandedHitVerticalPadding * 2
+    private static let dockExpandedEdgeInset: CGFloat = 10
+    private static let dockTapThreshold: CGFloat = 8
+    private static let dockSwipeThreshold: CGFloat = 12
+    private static let dockSwipeMaxVerticalDelta: CGFloat = 28
+    private static let dockMinVerticalRatio: Double = 0.14
+    private static let dockMaxVerticalRatio: Double = 0.82
+    private static let dockDefaultVerticalRatio: Double = 0.72
+    private static let dockAutoRetractDelayMs: Int = 3000
+    private static let dockAutoDimDelayMs: Int = 2500
 
     private struct FloatingControlSizeKey: PreferenceKey {
-        static let defaultValue: CGSize = CGSize(width: 44, height: 44)
+        static let defaultValue: CGSize = .zero
 
         static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
             let next = nextValue()
@@ -63,16 +72,26 @@ struct MainBrowserView: View {
     @State private var activeSheet: ActiveSheet?
     @State private var pendingAfterSheetDismiss: (() -> Void)?
     @State private var dialogPromptText: String = ""
-    @State private var floatingControlSize: CGSize = CGSize(width: 44, height: 44)
+    @State private var expandedCapsuleSize: CGSize = CGSize(width: 84, height: 44)
     @State private var orbDragOffset: CGSize = .zero
     @State private var isOrbPressed: Bool = false
     @State private var isOrbDragging: Bool = false
     @State private var isOrbAwake: Bool = true
+    @State private var isDockExpanded: Bool = false
     @State private var orbDimTask: Task<Void, Never>?
+    @State private var dockRetractTask: Task<Void, Never>?
     @GestureState private var isOrbGestureActive: Bool = false
 
     private var chromeStyle: AppChromeStyle {
         AppChromeStyle(rawValue: chromeStyleRaw) ?? .floatingOrb
+    }
+
+    private var isQuotaCapsuleExpanded: Bool {
+        showQuotaBadge && isDockExpanded
+    }
+
+    private var dockTransitionAnchor: UnitPoint {
+        orbOnTrailing ? .trailing : .leading
     }
 
     private var activeProfile: AccountProfile {
@@ -343,6 +362,7 @@ struct MainBrowserView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             cancelOrbDim()
+            cancelDockRetract()
         }
         .onChange(of: keepScreenAwake) { _, newValue in
             syncIdleTimer(isActive: scenePhase == .active, keepAwake: newValue)
@@ -351,13 +371,27 @@ struct MainBrowserView: View {
             syncIdleTimer(isActive: newPhase == .active, keepAwake: keepScreenAwake)
         }
         .onChange(of: accountStore.activeProfileID) { _, _ in
+            collapseDock(animated: true)
             if chromeStyle == .floatingOrb {
                 wakeOrb(autoDim: true)
             }
         }
-        .onChange(of: showQuotaBadge) { _, _ in
+        .onChange(of: showQuotaBadge) { _, newValue in
+            if !newValue {
+                collapseDock(animated: true)
+            }
             if chromeStyle == .floatingOrb {
                 wakeOrb(autoDim: true)
+            }
+        }
+        .onChange(of: activeSheet) { _, newSheet in
+            if newSheet != nil {
+                collapseDock(animated: true)
+            }
+        }
+        .onChange(of: chromeStyleRaw) { _, _ in
+            if chromeStyle != .floatingOrb {
+                collapseDock(animated: false)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: chromeStyleRaw)
@@ -440,7 +474,7 @@ struct MainBrowserView: View {
             HStack(spacing: 6) {
                 Circle()
                     .fill(activeProfile.colorTag.color(for: effectiveColorScheme))
-                    .frame(width: 8, height: 8)
+                    .frame(width: 7, height: 7)
 
                 Text(activeProfile.displayName)
                     .font(.caption.weight(.semibold))
@@ -450,16 +484,33 @@ struct MainBrowserView: View {
                 if showQuotaBadge {
                     TimelineView(.periodic(from: .now, by: 60)) { context in
                         let now = max(context.date, Date())
-                        let remainingPct = activeProfile.quotaTracker.effectiveRemainingPercent(at: now)
-                        HStack(spacing: 4) {
-                            Circle()
-                                .fill(quotaStatusColor(for: remainingPct))
-                                .frame(width: 5, height: 5)
+                        let tracker = activeProfile.quotaTracker
+                        let remainingPct = tracker.effectiveRemainingPercent(at: now)
+                        let countdown = tracker.formattedCountdown(at: now)
 
-                            Text(activeProfile.quotaTracker.compactBadgeText(at: now))
-                                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                                .foregroundStyle(palette.secondaryText)
-                                .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Rectangle()
+                                .fill(palette.outline)
+                                .frame(width: 0.75, height: 10)
+
+                            if let pct = remainingPct {
+                                Text("\(pct)%")
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                    .foregroundStyle(quotaCompactTextColor(for: pct))
+                                    .lineLimit(1)
+
+                                if let countdown {
+                                    Text(countdown)
+                                        .font(.system(size: 10, weight: .regular).monospacedDigit())
+                                        .foregroundStyle(palette.secondaryText.opacity(0.85))
+                                        .lineLimit(1)
+                                }
+                            } else {
+                                Text(tracker.planTier.shortLabel)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(palette.secondaryText)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -473,11 +524,11 @@ struct MainBrowserView: View {
             .background(palette.elevatedSurface, in: Capsule())
             .overlay(
                 Capsule()
-                    .strokeBorder(palette.outline, lineWidth: 0.75)
+                    .strokeBorder(palette.outline, lineWidth: 0.5)
             )
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: showQuotaBadge ? 280 : 180, alignment: .leading)
+        .frame(maxWidth: showQuotaBadge ? 260 : 180, alignment: .leading)
         .accessibilityLabel("切换账号，当前为 \(activeProfile.displayName)")
     }
 
@@ -495,27 +546,34 @@ struct MainBrowserView: View {
 
     private var floatingAccountOrbLayer: some View {
         GeometryReader { proxy in
-            let width = max(proxy.size.width, Self.orbSize + Self.orbEdgeInset * 2)
-            let height = max(proxy.size.height, Self.orbSize + Self.orbEdgeInset * 2)
-            let maxControlWidth = max(width - Self.orbEdgeInset * 2, Self.orbSize)
-            let controlWidth: CGFloat = showQuotaBadge
-                ? min(max(floatingControlSize.width, Self.orbSize), maxControlWidth)
-                : Self.orbSize
-            let controlHeight: CGFloat = showQuotaBadge ? Self.capsuleHeight : Self.orbSize
+            let isExpanded = isQuotaCapsuleExpanded
+            let width = max(proxy.size.width, Self.dockTuckHitWidth * 2)
+            let height = max(proxy.size.height, Self.dockTuckHitHeight + 24)
+            let edgeInset: CGFloat = isExpanded ? Self.dockExpandedEdgeInset : 0
+            let maxControlWidth = max(width - edgeInset * 2, Self.dockTuckHitWidth)
+            let maxControlHeight = max(height - 16, Self.dockTuckHitHeight)
+            let controlWidth: CGFloat = isExpanded
+                ? min(max(expandedCapsuleSize.width, Self.dockExpandedHitHeight), maxControlWidth)
+                : Self.dockTuckHitWidth
+            let controlHeight: CGFloat = isExpanded
+                ? min(max(expandedCapsuleSize.height, Self.dockExpandedHitHeight), maxControlHeight)
+                : Self.dockTuckHitHeight
             let halfWidth = controlWidth / 2
             let halfHeight = controlHeight / 2
 
-            let minX = min(Self.orbEdgeInset + halfWidth, width / 2)
-            let maxX = max(width - Self.orbEdgeInset - halfWidth, width / 2)
-            let rawMinY = max(halfHeight + Self.orbEdgeInset, height * CGFloat(Self.orbMinVerticalRatio))
-            let rawMaxY = min(height - halfHeight - Self.orbEdgeInset, height * CGFloat(Self.orbMaxVerticalRatio))
+            let minX = min(edgeInset + halfWidth, width / 2)
+            let maxX = max(width - edgeInset - halfWidth, width / 2)
+            let verticalMargin: CGFloat = 12
+            let rawMinY = max(halfHeight + verticalMargin, height * CGFloat(Self.dockMinVerticalRatio))
+            let rawMaxY = min(height - halfHeight - verticalMargin, height * CGFloat(Self.dockMaxVerticalRatio))
             let safeMinY = min(rawMinY, height / 2)
             let safeMaxY = max(rawMaxY, height / 2)
-            let clampedRatio = Self.clampedOrbRatio(orbVerticalRatio)
+            let clampedRatio = Self.clampedDockRatio(orbVerticalRatio)
             let restX = orbOnTrailing ? maxX : minX
             let restY = min(max(height * CGFloat(clampedRatio), safeMinY), safeMaxY)
-            let dragMinX = min(halfWidth + 4, width / 2)
-            let dragMaxX = max(width - halfWidth - 4, width / 2)
+            let dragEdgeMargin: CGFloat = isExpanded ? 4 : 0
+            let dragMinX = min(halfWidth + dragEdgeMargin, width / 2)
+            let dragMaxX = max(width - halfWidth - dragEdgeMargin, width / 2)
             let currentX = min(max(restX + orbDragOffset.width, dragMinX), dragMaxX)
             let currentY = min(max(restY + orbDragOffset.height, safeMinY), safeMaxY)
 
@@ -530,9 +588,10 @@ struct MainBrowserView: View {
                 if !isOrbPressed {
                     isOrbPressed = true
                     wakeOrb(autoDim: false)
+                    cancelDockRetract()
                 }
                 let distance = hypot(value.translation.width, value.translation.height)
-                if isOrbDragging || distance > Self.orbTapThreshold {
+                if isOrbDragging || distance > Self.dockTapThreshold {
                     if !isOrbDragging {
                         isOrbDragging = true
                     }
@@ -540,26 +599,65 @@ struct MainBrowserView: View {
                 }
             }
             .onEnded { value in
-                let distance = hypot(value.translation.width, value.translation.height)
+                let dx = value.translation.width
+                let dy = value.translation.height
+                let distance = hypot(dx, dy)
                 let wasDragging = isOrbDragging
+                let inwardDelta = orbOnTrailing ? -dx : dx
+                let outwardDelta = -inwardDelta
+                let finalX = restX + dx
+                let finalY = restY + dy
+                let crossedCenter = orbOnTrailing ? (finalX < width / 2) : (finalX >= width / 2)
                 isOrbPressed = false
 
-                if !wasDragging && distance <= Self.orbTapThreshold {
+                if !wasDragging && distance <= Self.dockTapThreshold {
                     isOrbDragging = false
                     orbDragOffset = .zero
-                    openAccountSwitcherFromOrb()
+                    if !showQuotaBadge {
+                        openAccountSwitcherFromOrb()
+                    } else if !isDockExpanded {
+                        expandDockWithAutoRetract()
+                    } else {
+                        collapseDock(animated: true)
+                        openAccountSwitcherFromOrb()
+                    }
+                } else if showQuotaBadge && !isDockExpanded &&
+                            inwardDelta >= Self.dockSwipeThreshold &&
+                            abs(dy) < Self.dockSwipeMaxVerticalDelta &&
+                            inwardDelta >= abs(dy) &&
+                            !crossedCenter {
+                    isOrbDragging = false
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                        orbDragOffset = .zero
+                        isDockExpanded = true
+                        isOrbAwake = true
+                    }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    scheduleDockAutoRetract()
+                } else if isExpanded &&
+                            outwardDelta >= Self.dockSwipeThreshold &&
+                            abs(dy) < Self.dockSwipeMaxVerticalDelta &&
+                            outwardDelta >= abs(dy) {
+                    isOrbDragging = false
+                    cancelDockRetract()
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+                        orbDragOffset = .zero
+                        isDockExpanded = false
+                    }
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                    wakeOrb(autoDim: true)
                 } else {
-                    let finalX = restX + value.translation.width
-                    let finalY = restY + value.translation.height
                     let snapToTrailing = finalX >= width / 2
                     let nextRatio = height > 0
-                        ? Self.clampedOrbRatio(Double(finalY / height))
-                        : Self.orbDefaultVerticalRatio
+                        ? Self.clampedDockRatio(Double(finalY / height))
+                        : Self.dockDefaultVerticalRatio
                     isOrbDragging = false
+                    cancelDockRetract()
                     withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
                         orbOnTrailing = snapToTrailing
                         orbVerticalRatio = nextRatio
                         orbDragOffset = .zero
+                        isDockExpanded = false
                     }
                     UIImpactFeedbackGenerator(style: .soft).impactOccurred()
                     wakeOrb(autoDim: true)
@@ -568,16 +666,14 @@ struct MainBrowserView: View {
 
             ZStack(alignment: .topLeading) {
                 floatingControlLabel
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear
-                                .preference(key: FloatingControlSizeKey.self, value: geo.size)
-                        }
-                        .allowsHitTesting(false)
+                    .frame(
+                        width: controlWidth,
+                        height: controlHeight,
+                        alignment: orbOnTrailing ? .trailing : .leading
                     )
-                    .contentShape(Capsule())
-                    .scaleEffect(isOrbPressed && !isOrbDragging ? 0.92 : 1.0)
-                    .opacity(isOrbPressed || isOrbDragging || isOrbAwake ? 0.94 : 0.52)
+                    .contentShape(Rectangle())
+                    .scaleEffect(isOrbPressed && !isOrbDragging ? 0.94 : 1.0)
+                    .opacity(isExpanded || isOrbPressed || isOrbDragging || isOrbAwake ? 0.94 : 0.50)
                     .animation(.easeOut(duration: 0.12), value: isOrbPressed)
                     .gesture(orbGesture)
                     .offset(x: currentX - halfWidth, y: currentY - halfHeight)
@@ -585,11 +681,18 @@ struct MainBrowserView: View {
                     .accessibilityAddTraits(.isButton)
                     .accessibilityLabel(
                         showQuotaBadge
-                            ? "账号与额度菜单，当前为 \(activeProfile.displayName)，\(activeProfile.quotaTracker.compactBadgeText())"
-                            : "账号与实用工具菜单，当前为 \(activeProfile.displayName)"
+                            ? "账号与额度把手，当前为 \(activeProfile.displayName)，\(activeProfile.quotaTracker.compactBadgeText())"
+                            : "账号与实用工具把手，当前为 \(activeProfile.displayName)"
                     )
-                    .accessibilityHint("轻点打开账号与工具面板，拖动可吸附左右边缘")
+                    .accessibilityHint(
+                        showQuotaBadge
+                            ? (isExpanded
+                               ? "轻点打开账号与额度面板，向外滑动收起"
+                               : "轻点或向内滑动展开额度，拖动可调整边缘位置")
+                            : "轻点打开账号与工具面板，拖动可调整边缘位置"
+                    )
                     .accessibilityAction {
+                        collapseDock(animated: true)
                         openAccountSwitcherFromOrb()
                     }
             }
@@ -597,9 +700,9 @@ struct MainBrowserView: View {
         }
         .onPreferenceChange(FloatingControlSizeKey.self) { newSize in
             guard newSize.width > 0 && newSize.height > 0 else { return }
-            if abs(newSize.width - floatingControlSize.width) > 0.5 ||
-                abs(newSize.height - floatingControlSize.height) > 0.5 {
-                floatingControlSize = newSize
+            if abs(newSize.width - expandedCapsuleSize.width) > 0.5 ||
+                abs(newSize.height - expandedCapsuleSize.height) > 0.5 {
+                expandedCapsuleSize = newSize
             }
         }
         .onAppear {
@@ -609,7 +712,9 @@ struct MainBrowserView: View {
             isOrbPressed = false
             isOrbDragging = false
             orbDragOffset = .zero
+            isDockExpanded = false
             cancelOrbDim()
+            cancelDockRetract()
         }
         .onChange(of: isOrbGestureActive) { _, active in
             if !active && (isOrbPressed || isOrbDragging) {
@@ -618,50 +723,158 @@ struct MainBrowserView: View {
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
                     orbDragOffset = .zero
                 }
-                wakeOrb(autoDim: true)
+                if isQuotaCapsuleExpanded {
+                    scheduleDockAutoRetract()
+                } else {
+                    wakeOrb(autoDim: true)
+                }
             }
         }
     }
 
     @ViewBuilder
     private var floatingControlLabel: some View {
-        if showQuotaBadge {
-            floatingQuotaCapsuleLabel
+        if isQuotaCapsuleExpanded {
+            expandedQuotaCapsuleLabel
+                .transition(
+                    .asymmetric(
+                        insertion: .scale(scale: 0.86, anchor: dockTransitionAnchor).combined(with: .opacity),
+                        removal: .scale(scale: 0.86, anchor: dockTransitionAnchor).combined(with: .opacity)
+                    )
+                )
         } else {
-            floatingOrbLabel
+            tuckedEdgeHandleLabel
+                .transition(.opacity)
         }
     }
 
-    private var floatingQuotaCapsuleLabel: some View {
+    private var tuckedEdgeHandleLabel: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let now = max(context.date, Date())
-            let badgeText = activeProfile.quotaTracker.compactBadgeText(at: now)
-            let remainingPct = activeProfile.quotaTracker.effectiveRemainingPercent(at: now)
+            let remainingPct: Int? = showQuotaBadge
+                ? activeProfile.quotaTracker.effectiveRemainingPercent(at: now)
+                : nil
+            let fillFraction = quotaFillFraction(for: remainingPct)
+            let barHeight: CGFloat = 24
+            let filledHeight = barHeight * fillFraction
+            let handleShape = UnevenRoundedRectangle(
+                topLeadingRadius: orbOnTrailing ? 5 : 0,
+                bottomLeadingRadius: orbOnTrailing ? 5 : 0,
+                bottomTrailingRadius: orbOnTrailing ? 0 : 5,
+                topTrailingRadius: orbOnTrailing ? 0 : 5,
+                style: .continuous
+            )
+
+            ZStack {
+                ZStack(alignment: .bottom) {
+                    Capsule()
+                        .fill(
+                            effectiveColorScheme == .dark
+                                ? Color.white.opacity(0.14)
+                                : Color.black.opacity(0.12)
+                        )
+
+                    if filledHeight > 0 {
+                        Capsule()
+                            .fill(quotaAccentGradient(for: remainingPct, vertical: true))
+                            .frame(height: max(filledHeight, 2.5))
+                    }
+                }
+                .frame(width: 2.5, height: barHeight)
+                .clipShape(Capsule())
+            }
+            .frame(width: Self.dockTuckVisualWidth, height: Self.dockTuckVisualHeight)
+            .background(
+                effectiveColorScheme == .dark
+                    ? Color(hex: "#141418", opacity: 0.88)
+                    : Color(hex: "#F4F6FA", opacity: 0.88),
+                in: handleShape
+            )
+            .overlay(
+                handleShape
+                    .strokeBorder(
+                        effectiveColorScheme == .dark
+                            ? Color.white.opacity(0.14)
+                            : Color.black.opacity(0.10),
+                        lineWidth: 0.5
+                    )
+            )
+            .shadow(
+                color: Color.black.opacity(effectiveColorScheme == .dark ? 0.28 : 0.08),
+                radius: 3,
+                x: orbOnTrailing ? -1 : 1,
+                y: 0
+            )
+            .frame(
+                width: Self.dockTuckHitWidth,
+                height: Self.dockTuckHitHeight,
+                alignment: orbOnTrailing ? .trailing : .leading
+            )
+            .contentShape(Rectangle())
+        }
+    }
+
+    private var expandedQuotaCapsuleLabel: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let now = max(context.date, Date())
+            let tracker = activeProfile.quotaTracker
+            let remainingPct = tracker.effectiveRemainingPercent(at: now)
+            let countdown = tracker.formattedCountdown(at: now)
+            let ringFraction = quotaFillFraction(for: remainingPct)
 
             HStack(spacing: 6) {
-                Circle()
-                    .fill(activeProfile.colorTag.color(for: effectiveColorScheme))
-                    .frame(width: 22, height: 22)
-                    .overlay {
-                        Text(activeProfile.initials)
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(effectiveColorScheme == .dark ? Color.black : Color.white)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.75)
+                ZStack {
+                    Circle()
+                        .stroke(
+                            effectiveColorScheme == .dark
+                                ? Color.white.opacity(0.14)
+                                : Color.black.opacity(0.10),
+                            lineWidth: 1.75
+                        )
+
+                    if ringFraction > 0 {
+                        Circle()
+                            .trim(from: 0, to: ringFraction)
+                            .stroke(
+                                quotaAccentGradient(for: remainingPct, vertical: false),
+                                style: StrokeStyle(lineWidth: 1.75, lineCap: .round)
+                            )
+                            .rotationEffect(.degrees(-90))
                     }
 
-                Text(badgeText)
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.primaryText)
-                    .lineLimit(1)
+                    Text(activeProfile.initials)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(palette.primaryText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, 2)
+                }
+                .frame(width: 20, height: 20)
 
-                Circle()
-                    .fill(quotaStatusColor(for: remainingPct))
-                    .frame(width: 6, height: 6)
+                if let pct = remainingPct {
+                    HStack(spacing: 4) {
+                        Text("\(pct)%")
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(palette.primaryText)
+                            .lineLimit(1)
+
+                        if let countdown {
+                            Text(countdown)
+                                .font(.system(size: 10, weight: .regular).monospacedDigit())
+                                .foregroundStyle(palette.secondaryText.opacity(0.85))
+                                .lineLimit(1)
+                        }
+                    }
+                } else {
+                    Text(tracker.planTier.shortLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(palette.primaryText.opacity(0.92))
+                        .lineLimit(1)
+                }
             }
-            .padding(.leading, 8)
-            .padding(.trailing, 10)
-            .frame(height: Self.capsuleHeight)
+            .padding(.leading, 5)
+            .padding(.trailing, 9)
+            .frame(height: Self.dockExpandedCapsuleHeight)
             .fixedSize()
             .background {
                 ZStack {
@@ -672,8 +885,8 @@ struct MainBrowserView: View {
                     Capsule()
                         .fill(
                             effectiveColorScheme == .dark
-                                ? Color(hex: AntigravityTheme.DarkHex.elevated, opacity: 0.55)
-                                : Color.white.opacity(0.45)
+                                ? Color(hex: "#121216", opacity: 0.86)
+                                : Color.white.opacity(0.86)
                         )
                 }
             }
@@ -681,73 +894,62 @@ struct MainBrowserView: View {
                 Capsule()
                     .strokeBorder(
                         effectiveColorScheme == .dark
-                            ? Color.white.opacity(0.24)
-                            : Color.black.opacity(0.14),
-                        lineWidth: 0.75
+                            ? Color.white.opacity(0.14)
+                            : Color.black.opacity(0.10),
+                        lineWidth: 0.5
                     )
             )
             .shadow(
-                color: Color.black.opacity(effectiveColorScheme == .dark ? 0.55 : 0.16),
-                radius: 8,
+                color: Color.black.opacity(effectiveColorScheme == .dark ? 0.36 : 0.10),
+                radius: 6,
                 x: 0,
-                y: 3
+                y: 2
+            )
+            .padding(.vertical, Self.dockExpandedHitVerticalPadding)
+            .contentShape(Capsule())
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .preference(key: FloatingControlSizeKey.self, value: geo.size)
+                }
+                .allowsHitTesting(false)
             )
         }
     }
 
-    private func quotaStatusColor(for remainingPercent: Int?) -> Color {
-        guard let percent = remainingPercent else {
-            return palette.successAccent
-        }
-        if percent >= 50 {
-            return palette.successAccent
-        }
-        if percent >= 20 {
-            return Color(hex: AntigravityTheme.BrandHex.yellow)
-        }
-        return Color(hex: AntigravityTheme.BrandHex.red)
+    private func quotaFillFraction(for remainingPercent: Int?) -> CGFloat {
+        guard let percent = remainingPercent else { return 1.0 }
+        return CGFloat(min(max(percent, 0), 100)) / 100.0
     }
 
-    private var floatingOrbLabel: some View {
-        ZStack {
-            Circle()
-                .fill(.ultraThinMaterial)
-                .environment(\.colorScheme, effectiveColorScheme)
-
-            Circle()
-                .fill(
-                    effectiveColorScheme == .dark
-                        ? Color(hex: AntigravityTheme.DarkHex.elevated, opacity: 0.55)
-                        : Color.white.opacity(0.45)
-                )
-
-            Circle()
-                .fill(activeProfile.colorTag.color(for: effectiveColorScheme))
-                .frame(width: 26, height: 26)
-                .overlay {
-                    Text(activeProfile.initials)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(effectiveColorScheme == .dark ? Color.black : Color.white)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.75)
-                }
+    private func quotaAccentGradient(for remainingPercent: Int?, vertical: Bool) -> LinearGradient {
+        let colors: [Color]
+        if let percent = remainingPercent, percent < 20 {
+            let coral = effectiveColorScheme == .dark ? Color(hex: "#F2B8B5") : Color(hex: "#B3261E")
+            colors = [coral, coral.opacity(0.82)]
+        } else if let percent = remainingPercent, percent < 50 {
+            let amber = effectiveColorScheme == .dark ? Color(hex: "#FDD663") : Color(hex: "#B06000")
+            colors = [amber, amber.opacity(0.84)]
+        } else {
+            colors = effectiveColorScheme == .dark
+                ? [Color(hex: AntigravityTheme.BrandHex.blue), Color(hex: AntigravityTheme.DarkHex.primary)]
+                : [Color(hex: AntigravityTheme.LightHex.primary), Color(hex: AntigravityTheme.BrandHex.blue)]
         }
-        .frame(width: Self.orbSize, height: Self.orbSize)
-        .overlay(
-            Circle()
-                .strokeBorder(
-                    effectiveColorScheme == .dark
-                        ? Color.white.opacity(0.24)
-                        : Color.black.opacity(0.14),
-                    lineWidth: 0.75
-                )
+        return LinearGradient(
+            colors: colors,
+            startPoint: vertical ? .bottom : .topLeading,
+            endPoint: vertical ? .top : .bottomTrailing
         )
-        .shadow(
-            color: Color.black.opacity(effectiveColorScheme == .dark ? 0.55 : 0.16),
-            radius: 8,
-            x: 0,
-            y: 3
-        )
+    }
+
+    private func quotaCompactTextColor(for remainingPercent: Int) -> Color {
+        if remainingPercent < 20 {
+            return effectiveColorScheme == .dark ? Color(hex: "#F2B8B5") : Color(hex: "#B3261E")
+        }
+        if remainingPercent < 50 {
+            return effectiveColorScheme == .dark ? Color(hex: "#FDD663") : Color(hex: "#B06000")
+        }
+        return palette.accent
     }
 
     private var offlineBanner: some View {
@@ -926,8 +1128,8 @@ struct MainBrowserView: View {
         .shadow(color: Color.black.opacity(effectiveColorScheme == .dark ? 0.35 : 0.12), radius: 8, y: 3)
     }
 
-    private static func clampedOrbRatio(_ ratio: Double) -> Double {
-        min(max(ratio, orbMinVerticalRatio), orbMaxVerticalRatio)
+    private static func clampedDockRatio(_ ratio: Double) -> Double {
+        min(max(ratio, dockMinVerticalRatio), dockMaxVerticalRatio)
     }
 
     @MainActor
@@ -935,6 +1137,50 @@ struct MainBrowserView: View {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         wakeOrb(autoDim: true)
         activeSheet = .accountSwitcher
+    }
+
+    @MainActor
+    private func expandDockWithAutoRetract() {
+        cancelOrbDim()
+        withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            isDockExpanded = true
+            isOrbAwake = true
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        scheduleDockAutoRetract()
+    }
+
+    @MainActor
+    private func scheduleDockAutoRetract() {
+        dockRetractTask?.cancel()
+        dockRetractTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Self.dockAutoRetractDelayMs))
+            guard !Task.isCancelled, !isOrbDragging, !isOrbPressed, isDockExpanded else { return }
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                isDockExpanded = false
+            }
+            dockRetractTask = nil
+            wakeOrb(autoDim: true)
+        }
+    }
+
+    @MainActor
+    private func collapseDock(animated: Bool) {
+        cancelDockRetract()
+        guard isDockExpanded else { return }
+        if animated {
+            withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                isDockExpanded = false
+            }
+        } else {
+            isDockExpanded = false
+        }
+    }
+
+    @MainActor
+    private func cancelDockRetract() {
+        dockRetractTask?.cancel()
+        dockRetractTask = nil
     }
 
     @MainActor
@@ -946,8 +1192,8 @@ struct MainBrowserView: View {
         }
         guard autoDim else { return }
         orbDimTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2500))
-            guard !Task.isCancelled, !isOrbDragging, !isOrbPressed else { return }
+            try? await Task.sleep(for: .milliseconds(Self.dockAutoDimDelayMs))
+            guard !Task.isCancelled, !isOrbDragging, !isOrbPressed, !isDockExpanded else { return }
             withAnimation(.easeInOut(duration: 0.35)) {
                 isOrbAwake = false
             }

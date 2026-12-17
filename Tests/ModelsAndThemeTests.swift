@@ -186,7 +186,7 @@ final class ModelsAndThemeTests: XCTestCase {
         XCTAssertFalse(AccountPlanTier.free.supportsFiveHourWindow)
         XCTAssertFalse(AccountPlanTier.workspace.supportsFiveHourWindow)
 
-        XCTAssertEqual(AppChromeStyle.floatingOrb.displayTitle, "悬浮窗")
+        XCTAssertEqual(AppChromeStyle.floatingOrb.displayTitle, "侧边把手")
         XCTAssertEqual(AppChromeStyle.minimalBar.displayTitle, "极简顶栏")
     }
 
