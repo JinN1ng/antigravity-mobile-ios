@@ -118,6 +118,104 @@ struct RemoteBookmark: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+enum AccountPlanTier: String, Codable, CaseIterable, Identifiable, Sendable {
+    case ultra
+    case pro
+    case plus
+    case free
+    case workspace
+
+    var id: String { rawValue }
+
+    var shortLabel: String {
+        switch self {
+        case .ultra: return "Ultra"
+        case .pro: return "Pro"
+        case .plus: return "Plus"
+        case .free: return "Free"
+        case .workspace: return "Team"
+        }
+    }
+
+    var supportsFiveHourWindow: Bool {
+        self == .ultra || self == .pro
+    }
+}
+
+struct AccountQuotaTracker: Codable, Hashable, Sendable {
+    var planTier: AccountPlanTier
+    var remainingPercent: Int? {
+        didSet {
+            if let value = remainingPercent {
+                let clamped = min(max(value, 0), 100)
+                if clamped != value {
+                    remainingPercent = clamped
+                }
+            }
+        }
+    }
+    var resetTargetDate: Date?
+    var updatedAt: Date?
+
+    enum CodingKeys: String, CodingKey {
+        case planTier
+        case remainingPercent
+        case resetTargetDate
+        case updatedAt
+    }
+
+    init(
+        planTier: AccountPlanTier = .ultra,
+        remainingPercent: Int? = nil,
+        resetTargetDate: Date? = nil,
+        updatedAt: Date? = nil
+    ) {
+        self.planTier = planTier
+        self.remainingPercent = remainingPercent.map { min(max($0, 0), 100) }
+        self.resetTargetDate = resetTargetDate
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        planTier = try container.decodeIfPresent(AccountPlanTier.self, forKey: .planTier) ?? .ultra
+        remainingPercent = try container.decodeIfPresent(Int.self, forKey: .remainingPercent)
+            .map { min(max($0, 0), 100) }
+        resetTargetDate = try container.decodeIfPresent(Date.self, forKey: .resetTargetDate)
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt)
+    }
+
+    func effectiveRemainingPercent(at now: Date = Date()) -> Int? {
+        if let target = resetTargetDate, target <= now {
+            return 100
+        }
+        return remainingPercent.map { min(max($0, 0), 100) }
+    }
+
+    func formattedCountdown(at now: Date = Date()) -> String? {
+        guard let target = resetTargetDate, target > now else { return nil }
+        let clampedInterval = min(target.timeIntervalSince(now), Double(Int.max / 2))
+        let totalMinutes = Int(clampedInterval) / 60
+        let hours = totalMinutes / 60
+        let mins = totalMinutes % 60
+        if hours > 0 {
+            return "\(hours)h\(String(format: "%02d", mins))m"
+        }
+        return "\(max(1, mins))m"
+    }
+
+    func compactBadgeText(at now: Date = Date()) -> String {
+        var parts: [String] = [planTier.shortLabel]
+        if let pct = effectiveRemainingPercent(at: now) {
+            parts.append("\(pct)%")
+        }
+        if let countdown = formattedCountdown(at: now) {
+            parts.append(countdown)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
 struct AccountProfile: Identifiable, Codable, Hashable, Sendable {
     let id: UUID
     var displayName: String
@@ -130,6 +228,22 @@ struct AccountProfile: Identifiable, Codable, Hashable, Sendable {
     var bookmarks: [RemoteBookmark]
     let createdAt: Date
     var updatedAt: Date
+    var quotaTracker: AccountQuotaTracker
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName
+        case emailHint
+        case colorTag
+        case startDestination
+        case viewportPreference
+        case launchMode
+        case lastURL
+        case bookmarks
+        case createdAt
+        case updatedAt
+        case quotaTracker
+    }
 
     init(
         id: UUID = UUID(),
@@ -142,7 +256,8 @@ struct AccountProfile: Identifiable, Codable, Hashable, Sendable {
         lastURL: URL? = nil,
         bookmarks: [RemoteBookmark] = [],
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        quotaTracker: AccountQuotaTracker = AccountQuotaTracker()
     ) {
         self.id = id
         self.displayName = displayName
@@ -155,6 +270,24 @@ struct AccountProfile: Identifiable, Codable, Hashable, Sendable {
         self.bookmarks = bookmarks
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.quotaTracker = quotaTracker
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        emailHint = try container.decodeIfPresent(String.self, forKey: .emailHint)
+        colorTag = try container.decode(AccountColorTag.self, forKey: .colorTag)
+        startDestination = try container.decode(RemoteDestination.self, forKey: .startDestination)
+        viewportPreference = try container.decode(ViewportPreference.self, forKey: .viewportPreference)
+        launchMode = try container.decode(AccountLaunchMode.self, forKey: .launchMode)
+        lastURL = try container.decodeIfPresent(URL.self, forKey: .lastURL)
+        bookmarks = try container.decodeIfPresent([RemoteBookmark].self, forKey: .bookmarks) ?? []
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        updatedAt = try container.decode(Date.self, forKey: .updatedAt)
+        quotaTracker = try container.decodeIfPresent(AccountQuotaTracker.self, forKey: .quotaTracker)
+            ?? AccountQuotaTracker()
     }
 
     var effectiveStartURL: URL {

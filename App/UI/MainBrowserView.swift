@@ -10,20 +10,32 @@ enum AppChromeStyle: String, CaseIterable, Identifiable, Sendable {
     var displayTitle: String {
         switch self {
         case .floatingOrb:
-            return "悬浮小圆点（沉浸全屏）"
+            return "悬浮窗"
         case .minimalBar:
-            return "极简顶栏（账号 + 菜单）"
+            return "极简顶栏"
         }
     }
 }
 
 struct MainBrowserView: View {
     private static let orbSize: CGFloat = 44
+    private static let capsuleHeight: CGFloat = 38
     private static let orbEdgeInset: CGFloat = 12
     private static let orbTapThreshold: CGFloat = 8
     private static let orbMinVerticalRatio: Double = 0.14
     private static let orbMaxVerticalRatio: Double = 0.82
     private static let orbDefaultVerticalRatio: Double = 0.72
+
+    private struct FloatingControlSizeKey: PreferenceKey {
+        static let defaultValue: CGSize = CGSize(width: 44, height: 44)
+
+        static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+            let next = nextValue()
+            if next.width > 0 && next.height > 0 {
+                value = next
+            }
+        }
+    }
 
     private enum ActiveSheet: String, Identifiable {
         case accountSwitcher
@@ -42,7 +54,8 @@ struct MainBrowserView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("antigravity.chromeStyle") private var chromeStyleRaw: String = AppChromeStyle.floatingOrb.rawValue
-    @AppStorage("antigravity.edgeToEdgeFullScreen") private var edgeToEdgeFullScreen: Bool = true
+    @AppStorage("antigravity.extendUnderStatusBar") private var extendUnderStatusBar: Bool = false
+    @AppStorage("antigravity.showQuotaBadge") private var showQuotaBadge: Bool = true
     @AppStorage("antigravity.keepScreenAwake") private var keepScreenAwake: Bool = false
     @AppStorage("antigravity.orbOnTrailing") private var orbOnTrailing: Bool = true
     @AppStorage("antigravity.orbVerticalRatio") private var orbVerticalRatio: Double = 0.72
@@ -50,6 +63,7 @@ struct MainBrowserView: View {
     @State private var activeSheet: ActiveSheet?
     @State private var pendingAfterSheetDismiss: (() -> Void)?
     @State private var dialogPromptText: String = ""
+    @State private var floatingControlSize: CGSize = CGSize(width: 44, height: 44)
     @State private var orbDragOffset: CGSize = .zero
     @State private var isOrbPressed: Bool = false
     @State private var isOrbDragging: Bool = false
@@ -103,7 +117,7 @@ struct MainBrowserView: View {
     }
 
     private var isFullEdgeToEdgeActive: Bool {
-        chromeStyle == .floatingOrb && edgeToEdgeFullScreen
+        chromeStyle == .floatingOrb && extendUnderStatusBar
     }
 
     private var webIgnoredSafeAreaEdges: Edge.Set {
@@ -206,7 +220,7 @@ struct MainBrowserView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .top) {
-                if webManager.snapshot.isLoading {
+                if webManager.snapshot.isLoading && webManager.snapshot.estimatedProgress < 0.99 {
                     slimLoadingProgressBar
                 }
             }
@@ -223,6 +237,12 @@ struct MainBrowserView: View {
                     accountStore: accountStore,
                     webManager: webManager,
                     keepScreenAwake: $keepScreenAwake,
+                    showQuotaBadge: $showQuotaBadge,
+                    onRequestSecureSafari: { url, useChooser in
+                        pendingAfterSheetDismiss = {
+                            webManager.openInSecureSafari(url: url, useAccountChooser: useChooser)
+                        }
+                    },
                     onActivateProfileAfterDismiss: { profile in
                         pendingAfterSheetDismiss = {
                             webManager.activateProfile(profile)
@@ -254,8 +274,9 @@ struct MainBrowserView: View {
                     accountStore: accountStore,
                     webManager: webManager,
                     chromeStyleRaw: $chromeStyleRaw,
-                    edgeToEdgeFullScreen: $edgeToEdgeFullScreen,
+                    extendUnderStatusBar: $extendUnderStatusBar,
                     keepScreenAwake: $keepScreenAwake,
+                    showQuotaBadge: $showQuotaBadge,
                     onRequestSecureSafari: { url in
                         pendingAfterSheetDismiss = {
                             webManager.openInSecureSafari(url: url, useAccountChooser: false)
@@ -330,6 +351,11 @@ struct MainBrowserView: View {
             syncIdleTimer(isActive: newPhase == .active, keepAwake: keepScreenAwake)
         }
         .onChange(of: accountStore.activeProfileID) { _, _ in
+            if chromeStyle == .floatingOrb {
+                wakeOrb(autoDim: true)
+            }
+        }
+        .onChange(of: showQuotaBadge) { _, _ in
             if chromeStyle == .floatingOrb {
                 wakeOrb(autoDim: true)
             }
@@ -421,6 +447,23 @@ struct MainBrowserView: View {
                     .foregroundStyle(palette.primaryText)
                     .lineLimit(1)
 
+                if showQuotaBadge {
+                    TimelineView(.periodic(from: .now, by: 60)) { context in
+                        let now = max(context.date, Date())
+                        let remainingPct = activeProfile.quotaTracker.effectiveRemainingPercent(at: now)
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(quotaStatusColor(for: remainingPct))
+                                .frame(width: 5, height: 5)
+
+                            Text(activeProfile.quotaTracker.compactBadgeText(at: now))
+                                .font(.system(size: 11, weight: .medium).monospacedDigit())
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(palette.secondaryText)
@@ -434,7 +477,7 @@ struct MainBrowserView: View {
             )
         }
         .buttonStyle(.plain)
-        .frame(maxWidth: 180, alignment: .leading)
+        .frame(maxWidth: showQuotaBadge ? 280 : 180, alignment: .leading)
         .accessibilityLabel("切换账号，当前为 \(activeProfile.displayName)")
     }
 
@@ -454,18 +497,25 @@ struct MainBrowserView: View {
         GeometryReader { proxy in
             let width = max(proxy.size.width, Self.orbSize + Self.orbEdgeInset * 2)
             let height = max(proxy.size.height, Self.orbSize + Self.orbEdgeInset * 2)
-            let halfOrb = Self.orbSize / 2
-            let minX = Self.orbEdgeInset + halfOrb
-            let maxX = width - Self.orbEdgeInset - halfOrb
-            let rawMinY = max(halfOrb + Self.orbEdgeInset, height * CGFloat(Self.orbMinVerticalRatio))
-            let rawMaxY = min(height - halfOrb - Self.orbEdgeInset, height * CGFloat(Self.orbMaxVerticalRatio))
+            let maxControlWidth = max(width - Self.orbEdgeInset * 2, Self.orbSize)
+            let controlWidth: CGFloat = showQuotaBadge
+                ? min(max(floatingControlSize.width, Self.orbSize), maxControlWidth)
+                : Self.orbSize
+            let controlHeight: CGFloat = showQuotaBadge ? Self.capsuleHeight : Self.orbSize
+            let halfWidth = controlWidth / 2
+            let halfHeight = controlHeight / 2
+
+            let minX = min(Self.orbEdgeInset + halfWidth, width / 2)
+            let maxX = max(width - Self.orbEdgeInset - halfWidth, width / 2)
+            let rawMinY = max(halfHeight + Self.orbEdgeInset, height * CGFloat(Self.orbMinVerticalRatio))
+            let rawMaxY = min(height - halfHeight - Self.orbEdgeInset, height * CGFloat(Self.orbMaxVerticalRatio))
             let safeMinY = min(rawMinY, height / 2)
             let safeMaxY = max(rawMaxY, height / 2)
             let clampedRatio = Self.clampedOrbRatio(orbVerticalRatio)
             let restX = orbOnTrailing ? maxX : minX
             let restY = min(max(height * CGFloat(clampedRatio), safeMinY), safeMaxY)
-            let dragMinX = min(halfOrb + 4, width / 2)
-            let dragMaxX = max(width - halfOrb - 4, width / 2)
+            let dragMinX = min(halfWidth + 4, width / 2)
+            let dragMaxX = max(width - halfWidth - 4, width / 2)
             let currentX = min(max(restX + orbDragOffset.width, dragMinX), dragMaxX)
             let currentY = min(max(restY + orbDragOffset.height, safeMinY), safeMaxY)
 
@@ -517,22 +567,40 @@ struct MainBrowserView: View {
             }
 
             ZStack(alignment: .topLeading) {
-                floatingOrbLabel
-                    .contentShape(Circle())
-                    .scaleEffect(isOrbPressed && !isOrbDragging ? 0.90 : 1.0)
-                    .opacity(isOrbPressed || isOrbDragging || isOrbAwake ? 0.94 : 0.50)
+                floatingControlLabel
+                    .background(
+                        GeometryReader { geo in
+                            Color.clear
+                                .preference(key: FloatingControlSizeKey.self, value: geo.size)
+                        }
+                        .allowsHitTesting(false)
+                    )
+                    .contentShape(Capsule())
+                    .scaleEffect(isOrbPressed && !isOrbDragging ? 0.92 : 1.0)
+                    .opacity(isOrbPressed || isOrbDragging || isOrbAwake ? 0.94 : 0.52)
                     .animation(.easeOut(duration: 0.12), value: isOrbPressed)
                     .gesture(orbGesture)
-                    .offset(x: currentX - halfOrb, y: currentY - halfOrb)
+                    .offset(x: currentX - halfWidth, y: currentY - halfHeight)
                     .accessibilityElement(children: .ignore)
                     .accessibilityAddTraits(.isButton)
-                    .accessibilityLabel("账号与实用工具菜单，当前为 \(activeProfile.displayName)")
+                    .accessibilityLabel(
+                        showQuotaBadge
+                            ? "账号与额度菜单，当前为 \(activeProfile.displayName)，\(activeProfile.quotaTracker.compactBadgeText())"
+                            : "账号与实用工具菜单，当前为 \(activeProfile.displayName)"
+                    )
                     .accessibilityHint("轻点打开账号与工具面板，拖动可吸附左右边缘")
                     .accessibilityAction {
                         openAccountSwitcherFromOrb()
                     }
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+        }
+        .onPreferenceChange(FloatingControlSizeKey.self) { newSize in
+            guard newSize.width > 0 && newSize.height > 0 else { return }
+            if abs(newSize.width - floatingControlSize.width) > 0.5 ||
+                abs(newSize.height - floatingControlSize.height) > 0.5 {
+                floatingControlSize = newSize
+            }
         }
         .onAppear {
             wakeOrb(autoDim: true)
@@ -553,6 +621,91 @@ struct MainBrowserView: View {
                 wakeOrb(autoDim: true)
             }
         }
+    }
+
+    @ViewBuilder
+    private var floatingControlLabel: some View {
+        if showQuotaBadge {
+            floatingQuotaCapsuleLabel
+        } else {
+            floatingOrbLabel
+        }
+    }
+
+    private var floatingQuotaCapsuleLabel: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            let now = max(context.date, Date())
+            let badgeText = activeProfile.quotaTracker.compactBadgeText(at: now)
+            let remainingPct = activeProfile.quotaTracker.effectiveRemainingPercent(at: now)
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(activeProfile.colorTag.color(for: effectiveColorScheme))
+                    .frame(width: 22, height: 22)
+                    .overlay {
+                        Text(activeProfile.initials)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(effectiveColorScheme == .dark ? Color.black : Color.white)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.75)
+                    }
+
+                Text(badgeText)
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(palette.primaryText)
+                    .lineLimit(1)
+
+                Circle()
+                    .fill(quotaStatusColor(for: remainingPct))
+                    .frame(width: 6, height: 6)
+            }
+            .padding(.leading, 8)
+            .padding(.trailing, 10)
+            .frame(height: Self.capsuleHeight)
+            .fixedSize()
+            .background {
+                ZStack {
+                    Capsule()
+                        .fill(.ultraThinMaterial)
+                        .environment(\.colorScheme, effectiveColorScheme)
+
+                    Capsule()
+                        .fill(
+                            effectiveColorScheme == .dark
+                                ? Color(hex: AntigravityTheme.DarkHex.elevated, opacity: 0.55)
+                                : Color.white.opacity(0.45)
+                        )
+                }
+            }
+            .overlay(
+                Capsule()
+                    .strokeBorder(
+                        effectiveColorScheme == .dark
+                            ? Color.white.opacity(0.24)
+                            : Color.black.opacity(0.14),
+                        lineWidth: 0.75
+                    )
+            )
+            .shadow(
+                color: Color.black.opacity(effectiveColorScheme == .dark ? 0.55 : 0.16),
+                radius: 8,
+                x: 0,
+                y: 3
+            )
+        }
+    }
+
+    private func quotaStatusColor(for remainingPercent: Int?) -> Color {
+        guard let percent = remainingPercent else {
+            return palette.successAccent
+        }
+        if percent >= 50 {
+            return palette.successAccent
+        }
+        if percent >= 20 {
+            return Color(hex: AntigravityTheme.BrandHex.yellow)
+        }
+        return Color(hex: AntigravityTheme.BrandHex.red)
     }
 
     private var floatingOrbLabel: some View {
@@ -602,7 +755,7 @@ struct MainBrowserView: View {
             Image(systemName: "wifi.slash")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(palette.errorAccent)
-            Text("当前无网络连接 — 恢复联网后 Antigravity 将自动重连")
+            Text("无网络连接")
                 .font(.caption)
                 .foregroundStyle(palette.primaryText)
                 .lineLimit(1)
@@ -618,10 +771,10 @@ struct MainBrowserView: View {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
                 .foregroundStyle(palette.errorAccent)
-            Text(message)
+            Text("加载失败")
                 .font(.caption)
                 .foregroundStyle(palette.primaryText)
-                .lineLimit(2)
+                .lineLimit(1)
             Spacer()
             Button("重试") {
                 webManager.reload()
@@ -632,6 +785,7 @@ struct MainBrowserView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(palette.elevatedSurface)
+        .accessibilityHint(message)
     }
 
     private func signInFallbackBanner(for hint: SignInBlockHint) -> some View {
@@ -640,7 +794,7 @@ struct MainBrowserView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(palette.errorAccent)
 
-            Text("登录受限，可改用 Safari 完成")
+            Text("内嵌登录受限")
                 .font(.caption)
                 .foregroundStyle(palette.primaryText)
                 .lineLimit(1)
@@ -677,18 +831,13 @@ struct MainBrowserView: View {
 
     private var crashRecoveryOverlay: some View {
         VStack(spacing: 14) {
-            Image(systemName: "arrow.triangle.2.circlepath.circle")
+            Image(systemName: "arrow.clockwise.circle")
                 .font(.system(size: 36))
                 .foregroundStyle(palette.accent)
 
-            Text("页面渲染进程已中断")
+            Text("页面已中断")
                 .font(.headline)
                 .foregroundStyle(palette.primaryText)
-
-            Text("为避免循环刷新，已暂停自动重载。你可以手动重新加载当前容器，或切换至安全 Safari 模式继续操作。")
-                .font(.footnote)
-                .foregroundStyle(palette.secondaryText)
-                .multilineTextAlignment(.center)
 
             HStack(spacing: 10) {
                 Button {
@@ -703,14 +852,14 @@ struct MainBrowserView: View {
                 Button {
                     webManager.openInSecureSafari(useAccountChooser: true)
                 } label: {
-                    Label("安全 Safari", systemImage: "safari")
+                    Label("Safari 打开", systemImage: "safari")
                         .font(.subheadline.weight(.medium))
                 }
                 .buttonStyle(.bordered)
             }
         }
         .padding(22)
-        .frame(maxWidth: 320)
+        .frame(maxWidth: 300)
         .background(palette.elevatedSurface, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)

@@ -167,4 +167,162 @@ final class ModelsAndThemeTests: XCTestCase {
         XCTAssertEqual(accountsSnapshot.underPageColor, sampledLight)
         XCTAssertFalse(accountsSnapshot.underPageColor?.isDark ?? true)
     }
+
+    func testAccountPlanTierAndChromeStyleLabels() {
+        XCTAssertEqual(AccountPlanTier.allCases, [.ultra, .pro, .plus, .free, .workspace])
+        XCTAssertEqual(AccountPlanTier.ultra.shortLabel, "Ultra")
+        XCTAssertEqual(AccountPlanTier.pro.shortLabel, "Pro")
+        XCTAssertEqual(AccountPlanTier.plus.shortLabel, "Plus")
+        XCTAssertEqual(AccountPlanTier.free.shortLabel, "Free")
+        XCTAssertEqual(AccountPlanTier.workspace.shortLabel, "Team")
+
+        for tier in AccountPlanTier.allCases {
+            XCTAssertEqual(tier.id, tier.rawValue)
+        }
+
+        XCTAssertTrue(AccountPlanTier.ultra.supportsFiveHourWindow)
+        XCTAssertTrue(AccountPlanTier.pro.supportsFiveHourWindow)
+        XCTAssertFalse(AccountPlanTier.plus.supportsFiveHourWindow)
+        XCTAssertFalse(AccountPlanTier.free.supportsFiveHourWindow)
+        XCTAssertFalse(AccountPlanTier.workspace.supportsFiveHourWindow)
+
+        XCTAssertEqual(AppChromeStyle.floatingOrb.displayTitle, "悬浮窗")
+        XCTAssertEqual(AppChromeStyle.minimalBar.displayTitle, "极简顶栏")
+    }
+
+    func testAccountQuotaTrackerFormattingClampingAndAutoReset() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let defaultTracker = AccountQuotaTracker()
+        XCTAssertEqual(defaultTracker.planTier, .ultra)
+        XCTAssertNil(defaultTracker.remainingPercent)
+        XCTAssertNil(defaultTracker.resetTargetDate)
+        XCTAssertNil(defaultTracker.updatedAt)
+        XCTAssertNil(defaultTracker.effectiveRemainingPercent(at: now))
+        XCTAssertNil(defaultTracker.formattedCountdown(at: now))
+        XCTAssertEqual(defaultTracker.compactBadgeText(at: now), "Ultra")
+
+        var clampedHigh = AccountQuotaTracker(planTier: .pro, remainingPercent: 145)
+        XCTAssertEqual(clampedHigh.remainingPercent, 100)
+        XCTAssertEqual(clampedHigh.compactBadgeText(at: now), "Pro · 100%")
+        clampedHigh.remainingPercent = -20
+        XCTAssertEqual(clampedHigh.remainingPercent, 0)
+        XCTAssertEqual(clampedHigh.compactBadgeText(at: now), "Pro · 0%")
+        clampedHigh.remainingPercent = 250
+        XCTAssertEqual(clampedHigh.remainingPercent, 100)
+
+        let clampedLow = AccountQuotaTracker(planTier: .free, remainingPercent: -5)
+        XCTAssertEqual(clampedLow.remainingPercent, 0)
+        XCTAssertEqual(clampedLow.compactBadgeText(at: now), "Free · 0%")
+
+        let withHoursAndMins = AccountQuotaTracker(
+            planTier: .ultra,
+            remainingPercent: 80,
+            resetTargetDate: now.addingTimeInterval(3 * 3600 + 12 * 60 + 25),
+            updatedAt: now
+        )
+        XCTAssertEqual(withHoursAndMins.effectiveRemainingPercent(at: now), 80)
+        XCTAssertEqual(withHoursAndMins.formattedCountdown(at: now), "3h12m")
+        XCTAssertEqual(withHoursAndMins.compactBadgeText(at: now), "Ultra · 80% · 3h12m")
+
+        let zeroPaddedMins = AccountQuotaTracker(
+            planTier: .pro,
+            remainingPercent: 50,
+            resetTargetDate: now.addingTimeInterval(2 * 3600 + 5 * 60)
+        )
+        XCTAssertEqual(zeroPaddedMins.formattedCountdown(at: now), "2h05m")
+        XCTAssertEqual(zeroPaddedMins.compactBadgeText(at: now), "Pro · 50% · 2h05m")
+
+        let exactHour = AccountQuotaTracker(
+            planTier: .pro,
+            remainingPercent: 40,
+            resetTargetDate: now.addingTimeInterval(3600)
+        )
+        XCTAssertEqual(exactHour.formattedCountdown(at: now), "1h00m")
+
+        let subHour = AccountQuotaTracker(
+            planTier: .ultra,
+            remainingPercent: 25,
+            resetTargetDate: now.addingTimeInterval(42 * 60)
+        )
+        XCTAssertEqual(subHour.formattedCountdown(at: now), "42m")
+        XCTAssertEqual(subHour.compactBadgeText(at: now), "Ultra · 25% · 42m")
+
+        let underOneMinute = AccountQuotaTracker(
+            planTier: .ultra,
+            remainingPercent: 10,
+            resetTargetDate: now.addingTimeInterval(25)
+        )
+        XCTAssertEqual(underOneMinute.formattedCountdown(at: now), "1m")
+
+        let fiveHourWindow = AccountQuotaTracker(
+            planTier: .ultra,
+            remainingPercent: 20,
+            resetTargetDate: now.addingTimeInterval(5 * 3600),
+            updatedAt: now
+        )
+        XCTAssertEqual(fiveHourWindow.effectiveRemainingPercent(at: now), 20)
+        XCTAssertEqual(fiveHourWindow.formattedCountdown(at: now), "5h00m")
+
+        let exactExpiry = now.addingTimeInterval(5 * 3600)
+        XCTAssertEqual(fiveHourWindow.effectiveRemainingPercent(at: exactExpiry), 100)
+        XCTAssertNil(fiveHourWindow.formattedCountdown(at: exactExpiry))
+        XCTAssertEqual(fiveHourWindow.compactBadgeText(at: exactExpiry), "Ultra · 100%")
+
+        let afterExpiry = now.addingTimeInterval(5 * 3600 + 180)
+        XCTAssertEqual(fiveHourWindow.effectiveRemainingPercent(at: afterExpiry), 100)
+        XCTAssertNil(fiveHourWindow.formattedCountdown(at: afterExpiry))
+        XCTAssertEqual(fiveHourWindow.compactBadgeText(at: afterExpiry), "Ultra · 100%")
+
+        let teamTracker = AccountQuotaTracker(planTier: .workspace, remainingPercent: 65)
+        XCTAssertEqual(teamTracker.compactBadgeText(at: now), "Team · 65%")
+    }
+
+    func testAccountProfileBackwardCompatibleDecodingWithoutQuotaTracker() throws {
+        let fixedNow = Date(timeIntervalSince1970: 1_750_000_000)
+        let bookmarkURL = try XCTUnwrap(URL(string: "https://antigravity.google.com/r/mac-studio"))
+        let original = AccountProfile(
+            displayName: "Legacy Account",
+            emailHint: "legacy@example.com",
+            colorTag: .purple,
+            startDestination: .remoteControl,
+            viewportPreference: .desktop,
+            launchMode: .embeddedContainer,
+            lastURL: bookmarkURL,
+            bookmarks: [RemoteBookmark(title: "Studio", url: bookmarkURL, createdAt: fixedNow)],
+            createdAt: fixedNow,
+            updatedAt: fixedNow,
+            quotaTracker: AccountQuotaTracker(
+                planTier: .pro,
+                remainingPercent: 75,
+                resetTargetDate: fixedNow.addingTimeInterval(3600),
+                updatedAt: fixedNow
+            )
+        )
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // Full v3 round-trip retains quotaTracker intact.
+        let v3Data = try encoder.encode(original)
+        let decodedV3 = try decoder.decode(AccountProfile.self, from: v3Data)
+        XCTAssertEqual(decodedV3, original)
+        XCTAssertEqual(decodedV3.quotaTracker.planTier, .pro)
+        XCTAssertEqual(decodedV3.quotaTracker.remainingPercent, 75)
+
+        // Legacy v1/v2 payload without "quotaTracker" decodes cleanly with default tracker.
+        var jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: v3Data) as? [String: Any])
+        jsonObject.removeValue(forKey: "quotaTracker")
+        let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
+        let decodedLegacy = try decoder.decode(AccountProfile.self, from: legacyData)
+
+        XCTAssertEqual(decodedLegacy.id, original.id)
+        XCTAssertEqual(decodedLegacy.displayName, "Legacy Account")
+        XCTAssertEqual(decodedLegacy.emailHint, "legacy@example.com")
+        XCTAssertEqual(decodedLegacy.colorTag, .purple)
+        XCTAssertEqual(decodedLegacy.viewportPreference, .desktop)
+        XCTAssertEqual(decodedLegacy.lastURL, bookmarkURL)
+        XCTAssertEqual(decodedLegacy.bookmarks.count, 1)
+        XCTAssertEqual(decodedLegacy.quotaTracker, AccountQuotaTracker())
+    }
 }

@@ -338,4 +338,90 @@ final class AccountStoreTests: XCTestCase {
         XCTAssertFalse(recorder.removedIDs.contains(activeID))
         XCTAssertFalse(recorder.removedIDs.contains(foreignID))
     }
+
+    @MainActor
+    func testUpdateQuotaTrackerPersistsAcrossReload() throws {
+        let store = AccountStore(storageURL: storageURL, userDefaults: testDefaults)
+        let proProfile = store.addProfile(
+            displayName: "Pro Dev",
+            emailHint: "pro@gmail.com",
+            colorTag: .purple,
+            startDestination: .remoteControl,
+            viewportPreference: .mobile,
+            launchMode: .embeddedContainer,
+            quotaTracker: AccountQuotaTracker(planTier: .pro, remainingPercent: 75)
+        )
+
+        XCTAssertEqual(proProfile.quotaTracker.planTier, .pro)
+        XCTAssertEqual(proProfile.quotaTracker.remainingPercent, 75)
+
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let resetTarget = now.addingTimeInterval(5 * 3600)
+        let updatedTracker = AccountQuotaTracker(
+            planTier: .ultra,
+            remainingPercent: 50,
+            resetTargetDate: resetTarget,
+            updatedAt: now
+        )
+
+        store.updateQuotaTracker(updatedTracker, for: proProfile.id)
+        // Updating an unknown UUID must be safely ignored.
+        store.updateQuotaTracker(AccountQuotaTracker(planTier: .free, remainingPercent: 0), for: UUID())
+
+        let reloaded = AccountStore(storageURL: storageURL, userDefaults: testDefaults)
+        let persisted = try XCTUnwrap(reloaded.profiles.first(where: { $0.id == proProfile.id }))
+        XCTAssertEqual(persisted.quotaTracker, updatedTracker)
+        XCTAssertEqual(persisted.quotaTracker.effectiveRemainingPercent(at: now), 50)
+        XCTAssertEqual(persisted.quotaTracker.formattedCountdown(at: now), "5h00m")
+        XCTAssertEqual(persisted.quotaTracker.effectiveRemainingPercent(at: resetTarget), 100)
+    }
+
+    @MainActor
+    func testDecodeLegacyAccountsJSONWithoutQuotaTracker() throws {
+        try FileManager.default.createDirectory(
+            at: tempDirectoryURL,
+            withIntermediateDirectories: true,
+            attributes: nil
+        )
+
+        let legacyID = try XCTUnwrap(UUID(uuidString: "11111111-2222-3333-4444-555555555555"))
+        let legacyJSON = """
+        [
+          {
+            "bookmarks": [],
+            "colorTag": "green",
+            "createdAt": "2026-01-15T10:00:00Z",
+            "displayName": "Legacy Account",
+            "emailHint": "legacy@gmail.com",
+            "id": "\(legacyID.uuidString)",
+            "lastURL": "https://antigravity.google.com/r/legacy-box",
+            "launchMode": "embeddedContainer",
+            "startDestination": {
+              "remoteControl": {}
+            },
+            "updatedAt": "2026-01-15T10:05:00Z",
+            "viewportPreference": "desktop"
+          }
+        ]
+        """
+        try Data(legacyJSON.utf8).write(to: storageURL)
+
+        let reloaded = AccountStore(storageURL: storageURL, userDefaults: testDefaults)
+        XCTAssertEqual(reloaded.profiles.count, 1)
+        XCTAssertEqual(reloaded.activeProfile.id, legacyID)
+        XCTAssertEqual(reloaded.activeProfile.displayName, "Legacy Account")
+        XCTAssertEqual(reloaded.activeProfile.emailHint, "legacy@gmail.com")
+        XCTAssertEqual(reloaded.activeProfile.colorTag, .green)
+        XCTAssertEqual(reloaded.activeProfile.startDestination, .remoteControl)
+        XCTAssertEqual(reloaded.activeProfile.viewportPreference, .desktop)
+        XCTAssertEqual(reloaded.activeProfile.launchMode, .embeddedContainer)
+        XCTAssertEqual(
+            reloaded.activeProfile.lastURL,
+            URL(string: "https://antigravity.google.com/r/legacy-box")
+        )
+        XCTAssertEqual(reloaded.activeProfile.quotaTracker, AccountQuotaTracker())
+        XCTAssertEqual(reloaded.activeProfile.quotaTracker.planTier, .ultra)
+        XCTAssertNil(reloaded.activeProfile.quotaTracker.remainingPercent)
+        XCTAssertNil(reloaded.activeProfile.quotaTracker.resetTargetDate)
+    }
 }

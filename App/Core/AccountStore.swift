@@ -80,7 +80,8 @@ final class AccountStore: ObservableObject {
         colorTag: AccountColorTag,
         startDestination: RemoteDestination,
         viewportPreference: ViewportPreference,
-        launchMode: AccountLaunchMode
+        launchMode: AccountLaunchMode,
+        quotaTracker: AccountQuotaTracker = AccountQuotaTracker()
     ) -> AccountProfile {
         let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmedName.isEmpty ? "Account \(profiles.count + 1)" : trimmedName
@@ -92,12 +93,20 @@ final class AccountStore: ObservableObject {
             colorTag: colorTag,
             startDestination: startDestination,
             viewportPreference: viewportPreference,
-            launchMode: launchMode
+            launchMode: launchMode,
+            quotaTracker: quotaTracker
         )
 
         profiles.append(profile)
         persistProfiles()
         return profile
+    }
+
+    func updateQuotaTracker(_ tracker: AccountQuotaTracker, for id: UUID) {
+        guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        profiles[index].quotaTracker = tracker
+        profiles[index].updatedAt = Date()
+        persistProfiles()
     }
 
     func updateProfile(_ profile: AccountProfile) {

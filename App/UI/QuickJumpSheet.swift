@@ -70,11 +70,12 @@ struct QuickJumpSheet: View {
                     }
                 }
 
-                portalsSection
+                homeSection
                 cliHandoffSection
                 bookmarksSection
             }
-            .navigationTitle("快捷跳转与 Remote 链接")
+            .listStyle(.insetGrouped)
+            .navigationTitle("链接与书签")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -94,7 +95,7 @@ struct QuickJumpSheet: View {
                 }
             }
             .alert(
-                "保存到「\(activeProfile.displayName)」书签",
+                "收藏书签",
                 isPresented: Binding(
                     get: { pendingBookmarkURL != nil },
                     set: { if !$0 { pendingBookmarkURL = nil } }
@@ -106,7 +107,7 @@ struct QuickJumpSheet: View {
                         let cleanTitle = bookmarkTitleInput.trimmingCharacters(in: .whitespacesAndNewlines)
                         let finalTitle = cleanTitle.isEmpty ? defaultTitle(for: url) : cleanTitle
                         accountStore.addBookmark(title: finalTitle, url: url, to: activeProfile.id)
-                        feedbackMessage = "已收藏书签「\(finalTitle)」"
+                        feedbackMessage = "已收藏「\(finalTitle)」"
                     }
                     pendingBookmarkURL = nil
                 }
@@ -121,66 +122,46 @@ struct QuickJumpSheet: View {
         }
     }
 
-    private var portalsSection: some View {
-        Section("官方入口直达") {
-            portalButton(
-                title: "Remote Control",
-                subtitle: "操控本地桌面端与 CLI 实例 · antigravity.google.com/",
-                systemImage: "desktopcomputer",
-                destination: .remoteControl
-            )
+    private var homeSection: some View {
+        Section {
+            Button {
+                webManager.load(destination: .remoteControl)
+                dismiss()
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "house")
+                        .font(.headline)
+                        .foregroundStyle(palette.accent)
+                        .frame(width: 32, height: 32)
+                        .background(palette.elevatedSurface, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            portalButton(
-                title: "Remote Agents",
-                subtitle: "无宿主机云端沙盒会话 · antigravity.google.com/remote",
-                systemImage: "cloud",
-                destination: .remoteAgents
-            )
-        }
-    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("返回主页")
+                            .font(.body.weight(.semibold))
+                            .foregroundStyle(palette.primaryText)
+                        Text(RemoteEndpoint.primaryHost)
+                            .font(.caption)
+                            .foregroundStyle(palette.secondaryText)
+                            .lineLimit(1)
+                    }
 
-    private func portalButton(
-        title: String,
-        subtitle: String,
-        systemImage: String,
-        destination: RemoteDestination
-    ) -> some View {
-        Button {
-            webManager.load(destination: destination)
-            dismiss()
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(.headline)
-                    .foregroundStyle(palette.accent)
-                    .frame(width: 34, height: 34)
-                    .background(palette.elevatedSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    Spacer()
 
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(palette.primaryText)
-                    Text(subtitle)
-                        .font(.caption)
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
                         .foregroundStyle(palette.secondaryText)
-                        .lineLimit(1)
                 }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(palette.secondaryText)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
             }
-            .padding(.vertical, 3)
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 
     private var cliHandoffSection: some View {
-        Section {
+        Section("粘贴 CLI 链接") {
             HStack(spacing: 8) {
-                TextField("粘贴 https://antigravity.google.com/r/...", text: $handoffInput)
+                TextField("https://antigravity.google.com/r/...", text: $handoffInput)
                     .keyboardType(.URL)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -200,7 +181,7 @@ struct QuickJumpSheet: View {
                             .foregroundStyle(palette.secondaryText)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("清空输入")
+                    .accessibilityLabel("清空")
                 }
 
                 Button("粘贴") {
@@ -215,21 +196,12 @@ struct QuickJumpSheet: View {
             if let result = validationResult {
                 switch result {
                 case .success(let url):
-                    Label(
-                        RemoteURLValidator.isCLIInteractiveHandoffURL(url)
-                            ? "已通过校验：CLI 交互交接深链"
-                            : "已通过校验：官方 Antigravity 链接",
-                        systemImage: "checkmark.circle.fill"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(palette.successAccent)
-
                     HStack(spacing: 10) {
                         Button {
                             webManager.load(url: url)
                             dismiss()
                         } label: {
-                            Label("容器打开", systemImage: "arrow.right.circle.fill")
+                            Label("打开", systemImage: "arrow.right.circle.fill")
                                 .font(.footnote.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                         }
@@ -237,23 +209,13 @@ struct QuickJumpSheet: View {
                         .tint(palette.accent)
 
                         Button {
-                            onRequestSecureSafari(url)
-                            dismiss()
-                        } label: {
-                            Label("安全 Safari", systemImage: "safari")
-                                .font(.footnote.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button {
                             bookmarkTitleInput = defaultTitle(for: url)
                             pendingBookmarkURL = url
                         } label: {
-                            Image(systemName: "bookmark.fill")
-                                .font(.footnote.weight(.semibold))
+                            Label("收藏", systemImage: "bookmark.fill")
+                                .font(.footnote.weight(.medium))
                         }
                         .buttonStyle(.bordered)
-                        .accessibilityLabel("保存为书签")
                     }
                     .padding(.vertical, 2)
 
@@ -263,29 +225,25 @@ struct QuickJumpSheet: View {
                         .foregroundStyle(palette.errorAccent)
                 }
             }
-        } header: {
-            Text("CLI 交接深链 (/r/<instance-id>)")
-        } footer: {
-            Text("严格仅接受 https 协议且域名为 \(RemoteEndpoint.primaryHost) 的官方链接，拒绝非白名单 URL。")
         }
     }
 
     private var bookmarksSection: some View {
-        Section {
+        Section("书签") {
             if let currentURL = currentBookmarkableURL {
                 Button {
                     let title = webManager.snapshot.pageTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                     bookmarkTitleInput = title.isEmpty ? defaultTitle(for: currentURL) : title
                     pendingBookmarkURL = currentURL
                 } label: {
-                    Label("收藏当前页面到此账号", systemImage: "bookmark.fill")
+                    Label("收藏当前页", systemImage: "bookmark.fill")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(palette.accent)
                 }
             }
 
             if activeProfile.bookmarks.isEmpty {
-                Text("暂无书签。可收藏当前会话或粘贴 CLI /r/ 链接快速访问。")
+                Text("暂无书签")
                     .font(.footnote)
                     .foregroundStyle(palette.secondaryText)
             } else {
@@ -315,12 +273,12 @@ struct QuickJumpSheet: View {
                                 onRequestSecureSafari(bookmark.url)
                                 dismiss()
                             } label: {
-                                Label("安全 Safari 打开", systemImage: "safari")
+                                Label("Safari 打开", systemImage: "safari")
                             }
 
                             Button {
                                 UIPasteboard.general.string = bookmark.url.absoluteString
-                                feedbackMessage = "已复制书签链接"
+                                feedbackMessage = "已复制链接"
                             } label: {
                                 Label("复制链接", systemImage: "doc.on.doc")
                             }
@@ -330,7 +288,7 @@ struct QuickJumpSheet: View {
                             Button(role: .destructive) {
                                 accountStore.removeBookmark(id: bookmark.id, from: activeProfile.id)
                             } label: {
-                                Label("删除书签", systemImage: "trash")
+                                Label("删除", systemImage: "trash")
                             }
                         } label: {
                             Image(systemName: "ellipsis.circle")
@@ -346,19 +304,14 @@ struct QuickJumpSheet: View {
                     }
                 }
             }
-        } header: {
-            Text("「\(activeProfile.displayName)」专属书签")
         }
     }
 
     private func defaultTitle(for url: URL) -> String {
         if RemoteURLValidator.isCLIInteractiveHandoffURL(url) {
             let instance = url.lastPathComponent
-            return instance.isEmpty ? "CLI Remote 会话" : "CLI · \(instance)"
+            return instance.isEmpty ? "CLI 会话" : "CLI · \(instance)"
         }
-        if url.path.lowercased().hasPrefix("/remote") {
-            return "Remote Agents"
-        }
-        return "Antigravity Remote"
+        return "Antigravity"
     }
 }

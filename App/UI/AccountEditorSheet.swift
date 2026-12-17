@@ -1,31 +1,6 @@
 import SwiftUI
-import UIKit
 
 struct AccountEditorSheet: View {
-    private enum StartDestinationChoice: String, CaseIterable, Identifiable {
-        case remoteControl
-        case remoteAgents
-        case customHandoff
-
-        var id: String { rawValue }
-
-        var title: String {
-            switch self {
-            case .remoteControl: return "Remote Control"
-            case .remoteAgents: return "Remote Agents"
-            case .customHandoff: return "自定义 CLI 链接"
-            }
-        }
-
-        var subtitle: String {
-            switch self {
-            case .remoteControl: return "https://antigravity.google.com/"
-            case .remoteAgents: return "https://antigravity.google.com/remote"
-            case .customHandoff: return "https://antigravity.google.com/r/..."
-            }
-        }
-    }
-
     @ObservedObject var accountStore: AccountStore
     let existingProfile: AccountProfile?
     let onSaved: (AccountProfile) -> Void
@@ -36,8 +11,8 @@ struct AccountEditorSheet: View {
     @State private var displayName: String
     @State private var emailHint: String
     @State private var colorTag: AccountColorTag
-    @State private var destinationChoice: StartDestinationChoice
-    @State private var customURLText: String
+    @State private var planTier: AccountPlanTier
+    private let preservedStartDestination: RemoteDestination
     private let preservedViewportPreference: ViewportPreference
 
     init(
@@ -52,19 +27,9 @@ struct AccountEditorSheet: View {
         _displayName = State(initialValue: existingProfile?.displayName ?? "")
         _emailHint = State(initialValue: existingProfile?.emailHint ?? "")
         _colorTag = State(initialValue: existingProfile?.colorTag ?? .blue)
+        _planTier = State(initialValue: existingProfile?.quotaTracker.planTier ?? .ultra)
+        self.preservedStartDestination = existingProfile?.startDestination ?? .remoteControl
         self.preservedViewportPreference = existingProfile?.viewportPreference ?? .mobile
-
-        switch existingProfile?.startDestination {
-        case .remoteAgents:
-            _destinationChoice = State(initialValue: .remoteAgents)
-            _customURLText = State(initialValue: "")
-        case .customHandoff(let url):
-            _destinationChoice = State(initialValue: .customHandoff)
-            _customURLText = State(initialValue: url.absoluteString)
-        default:
-            _destinationChoice = State(initialValue: .remoteControl)
-            _customURLText = State(initialValue: "")
-        }
     }
 
     private var palette: AntigravityPalette {
@@ -80,29 +45,8 @@ struct AccountEditorSheet: View {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private var customURLValidation: Result<URL, RemoteURLValidationError>? {
-        guard destinationChoice == .customHandoff else { return nil }
-        let trimmed = customURLText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .failure(.emptyInput) }
-        return RemoteURLValidator.validateHandoffURL(trimmed)
-    }
-
-    private var resolvedDestination: RemoteDestination? {
-        switch destinationChoice {
-        case .remoteControl:
-            return .remoteControl
-        case .remoteAgents:
-            return .remoteAgents
-        case .customHandoff:
-            if case .success(let url) = customURLValidation {
-                return .customHandoff(url)
-            }
-            return nil
-        }
-    }
-
     private var canSave: Bool {
-        !trimmedDisplayName.isEmpty && resolvedDestination != nil
+        !trimmedDisplayName.isEmpty
     }
 
     private var previewInitials: String {
@@ -120,9 +64,9 @@ struct AccountEditorSheet: View {
                 previewSection
                 identitySection
                 colorSection
-                destinationSection
+                planSection
             }
-            .navigationTitle(existingProfile == nil ? "添加新账号" : "编辑账号")
+            .navigationTitle(existingProfile == nil ? "添加账号" : "编辑账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -153,10 +97,21 @@ struct AccountEditorSheet: View {
                     Text(trimmedDisplayName.isEmpty ? "新账号" : trimmedDisplayName)
                         .font(.headline)
                         .foregroundStyle(palette.primaryText)
-                    Text(trimmedEmailHint ?? destinationChoice.subtitle)
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                        .lineLimit(1)
+
+                    HStack(spacing: 6) {
+                        if let hint = trimmedEmailHint {
+                            Text(hint)
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(1)
+                        }
+                        Text(planTier.shortLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(palette.tonalHighlightText)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(palette.tonalHighlight, in: Capsule())
+                    }
                 }
 
                 Spacer()
@@ -167,18 +122,14 @@ struct AccountEditorSheet: View {
 
     private var identitySection: some View {
         Section {
-            TextField("账号名称（如：工作、个人小号）", text: $displayName)
+            TextField("名称", text: $displayName)
                 .textInputAutocapitalization(.words)
                 .autocorrectionDisabled()
 
-            TextField("备注或邮箱（可选）", text: $emailHint)
+            TextField("备注/邮箱（可选）", text: $emailHint)
                 .keyboardType(.emailAddress)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-        } header: {
-            Text("账号信息")
-        } footer: {
-            Text("创建后将立即打开独立登录空间并加载 antigravity.google.com，本应用绝不保存密码。")
         }
     }
 
@@ -218,71 +169,38 @@ struct AccountEditorSheet: View {
         }
     }
 
-    private var destinationSection: some View {
-        Section {
-            Picker("默认起始页", selection: $destinationChoice) {
-                ForEach(StartDestinationChoice.allCases) { choice in
-                    Text(choice.title).tag(choice)
+    private var planSection: some View {
+        Section("套餐") {
+            Picker("套餐", selection: $planTier) {
+                ForEach(AccountPlanTier.allCases) { tier in
+                    Text(tier.shortLabel).tag(tier)
                 }
             }
             .pickerStyle(.segmented)
-
-            if destinationChoice == .customHandoff {
-                HStack(spacing: 8) {
-                    TextField("https://antigravity.google.com/r/...", text: $customURLText)
-                        .keyboardType(.URL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-
-                    Button("粘贴") {
-                        if let clip = UIPasteboard.general.string {
-                            customURLText = clip.trimmingCharacters(in: .whitespacesAndNewlines)
-                        }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if let validation = customURLValidation {
-                    switch validation {
-                    case .success(let url):
-                        Label(
-                            RemoteURLValidator.isCLIInteractiveHandoffURL(url)
-                                ? "已校验 CLI 交接深链"
-                                : "已校验官方 Antigravity 链接",
-                            systemImage: "checkmark.circle.fill"
-                        )
-                        .font(.caption)
-                        .foregroundStyle(palette.successAccent)
-                    case .failure(let error):
-                        Label(error.localizedDescription, systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(palette.errorAccent)
-                    }
-                }
-            } else {
-                Text(destinationChoice.subtitle)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(palette.secondaryText)
-            }
-        } header: {
-            Text("启动目标")
-        } footer: {
-            Text("自定义起始页仅允许 https://antigravity.google.com/ 域名。")
         }
     }
 
     private func saveProfile() {
-        guard let destination = resolvedDestination, !trimmedDisplayName.isEmpty else { return }
+        guard !trimmedDisplayName.isEmpty else { return }
 
         if var updated = existingProfile {
             updated.displayName = trimmedDisplayName
             updated.emailHint = trimmedEmailHint
             updated.colorTag = colorTag
-            updated.startDestination = destination
+            updated.startDestination = preservedStartDestination
             updated.viewportPreference = preservedViewportPreference
             updated.launchMode = .embeddedContainer
-            updated.updatedAt = Date()
+            let now = Date()
+            if let target = updated.quotaTracker.resetTargetDate, target <= now {
+                updated.quotaTracker.remainingPercent = 100
+                updated.quotaTracker.resetTargetDate = nil
+            }
+            updated.quotaTracker.planTier = planTier
+            if !planTier.supportsFiveHourWindow {
+                updated.quotaTracker.resetTargetDate = nil
+            }
+            updated.quotaTracker.updatedAt = now
+            updated.updatedAt = now
             accountStore.updateProfile(updated)
             onSaved(updated)
         } else {
@@ -290,9 +208,10 @@ struct AccountEditorSheet: View {
                 displayName: trimmedDisplayName,
                 emailHint: trimmedEmailHint,
                 colorTag: colorTag,
-                startDestination: destination,
+                startDestination: .remoteControl,
                 viewportPreference: .mobile,
-                launchMode: .embeddedContainer
+                launchMode: .embeddedContainer,
+                quotaTracker: AccountQuotaTracker(planTier: planTier)
             )
             onSaved(created)
         }

@@ -14,9 +14,14 @@ struct AccountSwitcherSheet: View {
         }
     }
 
+    private static let quotaPresets: [Int] = [100, 75, 50, 25, 0]
+    private static let googleOneCreditsURL = URL(string: "https://one.google.com/ai/credits")!
+
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webManager: WebContainerManager
     @Binding var keepScreenAwake: Bool
+    @Binding var showQuotaBadge: Bool
+    let onRequestSecureSafari: (URL?, Bool) -> Void
     let onActivateProfileAfterDismiss: (AccountProfile) -> Void
     let onRequestQuickJump: () -> Void
     let onRequestSettings: () -> Void
@@ -36,22 +41,6 @@ struct AccountSwitcherSheet: View {
 
     private var activeProfile: AccountProfile {
         accountStore.activeProfile
-    }
-
-    private var isOnRemoteAgents: Bool {
-        guard let currentURL = webManager.snapshot.currentURL,
-              currentURL.host?.lowercased() == RemoteEndpoint.primaryHost else {
-            return false
-        }
-        return currentURL.path.lowercased().hasPrefix("/remote")
-    }
-
-    private var isOnRemoteControl: Bool {
-        guard let currentURL = webManager.snapshot.currentURL,
-              currentURL.host?.lowercased() == RemoteEndpoint.primaryHost else {
-            return false
-        }
-        return !currentURL.path.lowercased().hasPrefix("/remote")
     }
 
     var body: some View {
@@ -79,10 +68,11 @@ struct AccountSwitcherSheet: View {
                 }
 
                 accountsSection
-                utilitiesSection
+                quotaSection
+                quickActionsSection
             }
             .listStyle(.insetGrouped)
-            .navigationTitle("账号与工具")
+            .navigationTitle("账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -94,7 +84,7 @@ struct AccountSwitcherSheet: View {
                             .font(.body)
                             .foregroundStyle(palette.secondaryText)
                     }
-                    .accessibilityLabel("设置与配置指南")
+                    .accessibilityLabel("设置")
 
                     Button("完成") { dismiss() }
                         .fontWeight(.semibold)
@@ -113,7 +103,7 @@ struct AccountSwitcherSheet: View {
                 }
             }
             .confirmationDialog(
-                "退出登录并清除会话？",
+                "退出登录？",
                 isPresented: Binding(
                     get: { profilePendingSignOut != nil },
                     set: { if !$0 { profilePendingSignOut = nil } }
@@ -121,17 +111,17 @@ struct AccountSwitcherSheet: View {
                 titleVisibility: .visible
             ) {
                 if let target = profilePendingSignOut {
-                    Button("退出「\(target.displayName)」登录", role: .destructive) {
+                    Button("退出「\(target.displayName)」", role: .destructive) {
                         profilePendingSignOut = nil
                         Task { @MainActor in
                             await webManager.clearAllSiteData(for: target.id)
-                            showToast("已退出「\(target.displayName)」的登录状态")
+                            showToast("已退出「\(target.displayName)」")
                         }
                     }
                 }
                 Button("取消", role: .cancel) { profilePendingSignOut = nil }
             } message: {
-                Text("将清除此账号的登录状态与本地会话数据，账号名称与书签会保留。")
+                Text("仅清除当前登录状态，账号配置保留。")
             }
             .confirmationDialog(
                 "删除账号？",
@@ -146,13 +136,13 @@ struct AccountSwitcherSheet: View {
                         profilePendingDeletion = nil
                         Task { @MainActor in
                             await webManager.deleteProfileAndDataStore(id: target.id)
-                            showToast("已删除账号「\(target.displayName)」")
+                            showToast("已删除「\(target.displayName)」")
                         }
                     }
                 }
                 Button("取消", role: .cancel) { profilePendingDeletion = nil }
             } message: {
-                Text("将移除此账号及对应的本地登录数据，且无法恢复。")
+                Text("将移除该账号与本地登录数据，无法恢复。")
             }
             .onDisappear {
                 toastDismissTask?.cancel()
@@ -164,14 +154,14 @@ struct AccountSwitcherSheet: View {
     }
 
     private var accountsSection: some View {
-        Section {
+        Section("切换账号") {
             ForEach(accountStore.profiles) { profile in
                 profileRow(for: profile)
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         Button(role: .destructive) {
                             profilePendingDeletion = profile
                         } label: {
-                            Label("删除账号", systemImage: "trash")
+                            Label("删除", systemImage: "trash")
                         }
 
                         Button {
@@ -186,13 +176,11 @@ struct AccountSwitcherSheet: View {
             Button {
                 editorMode = .create
             } label: {
-                Label("添加新账号", systemImage: "plus.circle.fill")
+                Label("添加账号", systemImage: "plus.circle.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(palette.accent)
                     .padding(.vertical, 2)
             }
-        } header: {
-            Text("切换账号")
         }
     }
 
@@ -214,17 +202,33 @@ struct AccountSwitcherSheet: View {
                             .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                     }
 
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(profile.displayName)
                             .font(.body.weight(isActive ? .semibold : .regular))
                             .foregroundStyle(palette.primaryText)
                             .lineLimit(1)
 
-                        if let hint = profile.emailHint, !hint.isEmpty {
-                            Text(hint)
-                                .font(.caption)
-                                .foregroundStyle(palette.secondaryText)
-                                .lineLimit(1)
+                        TimelineView(.periodic(from: .now, by: 60)) { context in
+                            let now = max(context.date, Date())
+                            HStack(spacing: 6) {
+                                if let hint = profile.emailHint, !hint.isEmpty {
+                                    Text(hint)
+                                        .font(.caption)
+                                        .foregroundStyle(palette.secondaryText)
+                                        .lineLimit(1)
+                                }
+
+                                Text(profile.quotaTracker.compactBadgeText(at: now))
+                                    .font(.caption2.weight(.medium).monospacedDigit())
+                                    .foregroundStyle(isActive ? palette.tonalHighlightText : palette.secondaryText)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        isActive ? palette.tonalHighlight : palette.secondarySurface,
+                                        in: Capsule()
+                                    )
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -256,13 +260,13 @@ struct AccountSwitcherSheet: View {
                     Button(role: .destructive) {
                         profilePendingSignOut = profile
                     } label: {
-                        Label("退出登录（清除会话）", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
                     }
 
                     Button(role: .destructive) {
                         profilePendingDeletion = profile
                     } label: {
-                        Label("删除账号", systemImage: "trash")
+                        Label("删除", systemImage: "trash")
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
@@ -276,132 +280,178 @@ struct AccountSwitcherSheet: View {
         .padding(.vertical, 2)
     }
 
-    private var utilitiesSection: some View {
-        let isDesktop = activeProfile.viewportPreference == .desktop
+    private var quotaSection: some View {
+        let tracker = activeProfile.quotaTracker
 
-        return Section {
-            VStack(spacing: 10) {
-                HStack(spacing: 10) {
-                    portalCardButton(
-                        title: "Remote Control",
-                        subtitle: "控电脑",
-                        systemImage: "desktopcomputer",
-                        isSelected: isOnRemoteControl
-                    ) {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        webManager.load(destination: .remoteControl)
-                        dismiss()
+        return Section("当前额度") {
+            Toggle(isOn: $showQuotaBadge) {
+                Label("额度悬浮", systemImage: "chart.bar")
+            }
+
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                let now = max(context.date, Date())
+                let effectivePercent = tracker.effectiveRemainingPercent(at: now)
+                let countdown = tracker.formattedCountdown(at: now)
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(quotaStatusColor(for: effectivePercent))
+                            .frame(width: 8, height: 8)
+
+                        Text(tracker.compactBadgeText(at: now))
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(palette.primaryText)
+                            .lineLimit(1)
+
+                        Spacer(minLength: 4)
+
+                        if tracker.planTier.supportsFiveHourWindow {
+                            if countdown != nil {
+                                Button {
+                                    resetQuotaToFull()
+                                } label: {
+                                    Text("重置 100%")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(palette.secondarySurface, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+
+                            Button {
+                                startFiveHourCountdown()
+                            } label: {
+                                Label(countdown == nil ? "5h 计时" : "重设 5h", systemImage: "timer")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(countdown != nil ? palette.tonalHighlightText : palette.accent)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 4)
+                                    .background(
+                                        countdown != nil ? palette.tonalHighlight : palette.secondarySurface,
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
 
-                    portalCardButton(
-                        title: "Remote Agents",
-                        subtitle: "云端",
-                        systemImage: "cloud",
-                        isSelected: isOnRemoteAgents
-                    ) {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        webManager.load(destination: .remoteAgents)
-                        dismiss()
+                    HStack(spacing: 6) {
+                        ForEach(AccountPlanTier.allCases) { tier in
+                            let isSelected = tracker.planTier == tier
+                            Button {
+                                updatePlanTier(tier)
+                            } label: {
+                                Text(tier.shortLabel)
+                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                    .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.secondaryText)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isSelected ? palette.tonalHighlight : palette.secondarySurface,
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    HStack(spacing: 6) {
+                        ForEach(Self.quotaPresets, id: \.self) { percent in
+                            let isSelected = effectivePercent == percent
+                            Button {
+                                updateRemainingPercent(percent)
+                            } label: {
+                                Text("\(percent)%")
+                                    .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                                    .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.primaryText)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isSelected ? palette.tonalHighlight : palette.secondarySurface,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
+                .padding(.vertical, 4)
+            }
 
-                HStack(spacing: 8) {
-                    utilityGridButton(
-                        title: "粘贴链接",
-                        systemImage: "doc.on.clipboard"
-                    ) {
-                        handlePasteAndOpenLink()
-                    }
+            if tracker.planTier != .workspace {
+                Button {
+                    onRequestSecureSafari(Self.googleOneCreditsURL, false)
+                    dismiss()
+                } label: {
+                    Label("查看官方 AI 额度", systemImage: "safari")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.accent)
+                }
+            }
+        }
+    }
 
-                    utilityGridButton(
-                        title: isDesktop ? "桌面视图" : "移动视图",
-                        systemImage: activeProfile.viewportPreference.systemImage,
-                        isHighlighted: isDesktop
-                    ) {
-                        let nextMode = accountStore.toggleViewportPreference(for: activeProfile.id)
-                        webManager.applyViewportPreference(nextMode, for: activeProfile.id)
-                        UISelectionFeedbackGenerator().selectionChanged()
-                        dismiss()
-                    }
+    private var quickActionsSection: some View {
+        let isDesktop = activeProfile.viewportPreference == .desktop
 
-                    utilityGridButton(
-                        title: "复制链接",
-                        systemImage: "doc.on.doc"
-                    ) {
-                        copyCurrentPageURL()
-                    }
+        return Section("快捷") {
+            HStack(spacing: 8) {
+                quickActionTile(
+                    title: "主页",
+                    systemImage: "house"
+                ) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    webManager.load(destination: .remoteControl)
+                    dismiss()
+                }
 
-                    utilityGridButton(
-                        title: "强刷页面",
-                        systemImage: "arrow.clockwise"
-                    ) {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        webManager.reload()
-                        dismiss()
-                    }
+                quickActionTile(
+                    title: "粘贴链接",
+                    systemImage: "link"
+                ) {
+                    handlePasteAndOpenLink()
+                }
+
+                quickActionTile(
+                    title: isDesktop ? "桌面视图" : "移动视图",
+                    systemImage: activeProfile.viewportPreference.systemImage,
+                    isHighlighted: isDesktop
+                ) {
+                    let nextMode = accountStore.toggleViewportPreference(for: activeProfile.id)
+                    webManager.applyViewportPreference(nextMode, for: activeProfile.id)
+                    UISelectionFeedbackGenerator().selectionChanged()
+                    dismiss()
+                }
+
+                quickActionTile(
+                    title: "强刷",
+                    systemImage: "arrow.clockwise"
+                ) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    webManager.reload()
+                    dismiss()
                 }
             }
             .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
             .listRowBackground(Color.clear)
 
+            Button {
+                copyCurrentPageURL()
+            } label: {
+                Label("复制当前链接", systemImage: "doc.on.doc")
+                    .foregroundStyle(palette.primaryText)
+            }
+
             Toggle(isOn: $keepScreenAwake) {
                 Label("保持屏幕常亮", systemImage: "sun.max")
             }
-        } header: {
-            Text("实用工具")
         }
     }
 
-    private func portalCardButton(
-        title: String,
-        subtitle: String,
-        systemImage: String,
-        isSelected: Bool,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 10) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.accent)
-                    .frame(width: 28, height: 28)
-                    .background(
-                        isSelected ? palette.accent.opacity(0.22) : palette.secondarySurface,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.primaryText)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                    Text(subtitle)
-                        .font(.caption2)
-                        .foregroundStyle(isSelected ? palette.tonalHighlightText.opacity(0.85) : palette.secondaryText)
-                        .lineLimit(1)
-                }
-
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity)
-            .background(
-                isSelected ? palette.tonalHighlight : palette.elevatedSurface,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(palette.outline, lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        }
-        .buttonStyle(.plain)
-        .accessibilityLabel("\(title) \(subtitle)")
-    }
-
-    private func utilityGridButton(
+    private func quickActionTile(
         title: String,
         systemImage: String,
         isHighlighted: Bool = false,
@@ -436,6 +486,62 @@ struct AccountSwitcherSheet: View {
         .accessibilityLabel(title)
     }
 
+    private func quotaStatusColor(for percent: Int?) -> Color {
+        guard let percent else { return palette.successAccent }
+        if percent >= 50 { return palette.successAccent }
+        if percent >= 20 { return Color(hex: AntigravityTheme.BrandHex.yellow) }
+        return palette.errorAccent
+    }
+
+    private func updatePlanTier(_ tier: AccountPlanTier) {
+        let now = Date()
+        var tracker = activeProfile.quotaTracker
+        if let target = tracker.resetTargetDate, target <= now {
+            tracker.remainingPercent = 100
+            tracker.resetTargetDate = nil
+        }
+        tracker.planTier = tier
+        if !tier.supportsFiveHourWindow {
+            tracker.resetTargetDate = nil
+        }
+        tracker.updatedAt = now
+        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    private func updateRemainingPercent(_ percent: Int) {
+        let now = Date()
+        var tracker = activeProfile.quotaTracker
+        tracker.remainingPercent = percent
+        if percent >= 100 || (tracker.resetTargetDate.map { $0 <= now } ?? false) {
+            tracker.resetTargetDate = nil
+        }
+        tracker.updatedAt = now
+        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func startFiveHourCountdown() {
+        let now = Date()
+        var tracker = activeProfile.quotaTracker
+        if let target = tracker.resetTargetDate, target <= now {
+            tracker.remainingPercent = 100
+        }
+        tracker.resetTargetDate = now.addingTimeInterval(5 * 3600)
+        tracker.updatedAt = now
+        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func resetQuotaToFull() {
+        var tracker = activeProfile.quotaTracker
+        tracker.remainingPercent = 100
+        tracker.resetTargetDate = nil
+        tracker.updatedAt = Date()
+        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+
     private func handlePasteAndOpenLink() {
         if let rawClipboard = UIPasteboard.general.string,
            case .success(let validURL) = RemoteURLValidator.validateHandoffURL(rawClipboard) {
@@ -453,7 +559,7 @@ struct AccountSwitcherSheet: View {
         let targetURL = webManager.snapshot.currentURL ?? activeProfile.resumeOrStartURL
         UIPasteboard.general.string = targetURL.absoluteString
         UINotificationFeedbackGenerator().notificationOccurred(.success)
-        showToast("已复制当前页面链接")
+        showToast("已复制当前链接")
     }
 
     private func showToast(_ message: String) {
