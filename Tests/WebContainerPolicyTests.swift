@@ -111,10 +111,37 @@ final class WebContainerPolicyTests: XCTestCase {
             .openAuthPopup(googleLogin)
         )
 
-        // Corporate Workspace SSO chain allowed only when transitioning from Google Auth host & not external companion.
+        // Localized Google sign-in, account switcher, consent, and auth API hosts stay inside WKWebView.
+        let localizedAndAuthURLs = [
+            try XCTUnwrap(URL(string: "https://accounts.google.com.hk/v3/signin/identifier")),
+            try XCTUnwrap(URL(string: "https://accounts.google.co.jp/ServiceLogin")),
+            try XCTUnwrap(URL(string: "https://accounts.google.co.uk/signin/v2/challenge")),
+            try XCTUnwrap(URL(string: "https://ogs.google.com/u/0/widget/account")),
+            try XCTUnwrap(URL(string: "https://consent.google.com/m?continue=https://antigravity.google.com/")),
+            try XCTUnwrap(URL(string: "https://identitytoolkit.googleapis.com/v1/accounts")),
+            try XCTUnwrap(URL(string: "https://ssl.gstatic.com/accounts/static/challenge"))
+        ]
+        for authURL in localizedAndAuthURLs {
+            XCTAssertEqual(
+                RemoteURLValidator.navigationPolicy(
+                    for: authURL,
+                    isMainFrame: true,
+                    isNewWindow: false,
+                    activeContainerHost: RemoteEndpoint.primaryHost
+                ),
+                .allowInContainer,
+                "Expected in-container auth navigation for \(authURL.absoluteString)"
+            )
+        }
+
+        // Corporate Workspace SSO chain allowed from localized accounts.google.* as well as accounts.google.com.
         let corpSSO = try XCTUnwrap(URL(string: "https://sso.enterprise.example/saml2/login"))
         XCTAssertEqual(
             RemoteURLValidator.navigationPolicy(for: corpSSO, isMainFrame: true, isNewWindow: false, activeContainerHost: "accounts.google.com"),
+            .allowInContainer
+        )
+        XCTAssertEqual(
+            RemoteURLValidator.navigationPolicy(for: corpSSO, isMainFrame: true, isNewWindow: false, activeContainerHost: "accounts.google.com.hk"),
             .allowInContainer
         )
         XCTAssertEqual(
@@ -127,6 +154,7 @@ final class WebContainerPolicyTests: XCTestCase {
             RemoteEndpoint.docsRemoteControlURL,
             RemoteEndpoint.geminiAdminConsoleURL,
             try XCTUnwrap(URL(string: "https://admin.google.com/")),
+            try XCTUnwrap(URL(string: "https://one.google.com/")),
             try XCTUnwrap(URL(string: "https://support.google.com/accounts"))
         ]
         for companion in companionURLs {
@@ -173,11 +201,11 @@ final class WebContainerPolicyTests: XCTestCase {
             )
         )
 
-        // Standard Google Sign-In page yields .informational hint.
+        // Normal Google Sign-In pages (standard & localized) return nil — no unsolicited Safari prompt.
         let normalSignIn = try XCTUnwrap(
             URL(string: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fantigravity.google.com%2Fremote")
         )
-        let infoHint = try XCTUnwrap(
+        XCTAssertNil(
             RemoteURLValidator.detectSignInBlock(
                 url: normalSignIn,
                 title: "Sign in - Google Accounts",
@@ -185,29 +213,41 @@ final class WebContainerPolicyTests: XCTestCase {
                 returnURL: nil
             )
         )
-        XCTAssertEqual(infoHint.severity, .informational)
-        XCTAssertEqual(infoHint.detectedURL, normalSignIn)
-        XCTAssertTrue(infoHint.suggestedSafariURL.absoluteString.contains("AccountChooser"))
-        XCTAssertTrue(infoHint.suggestedSafariURL.absoluteString.contains("alice%40example.com") ||
-                      infoHint.suggestedSafariURL.absoluteString.contains("alice@example.com"))
-        XCTAssertTrue(infoHint.suggestedSafariURL.absoluteString.contains("antigravity.google.com%2Fremote") ||
-                      infoHint.suggestedSafariURL.absoluteString.contains("antigravity.google.com/remote"))
+        let localizedNormalSignIn = try XCTUnwrap(
+            URL(string: "https://accounts.google.com.hk/v3/signin/identifier?continue=https%3A%2F%2Fantigravity.google.com%2F")
+        )
+        XCTAssertNil(
+            RemoteURLValidator.detectSignInBlock(
+                url: localizedNormalSignIn,
+                title: "登录 - Google 账号",
+                emailHint: "alice@example.com",
+                returnURL: nil
+            )
+        )
 
-        // Rejected path yields .rejected severity.
-        let rejectedPathURL = try XCTUnwrap(URL(string: "https://accounts.google.com/v3/signin/rejected?flowName=GlifWebSignIn"))
+        // Rejected path yields .rejected severity with safe AccountChooser Safari fallback URL.
+        let rejectedPathURL = try XCTUnwrap(
+            URL(string: "https://accounts.google.com/v3/signin/rejected?flowName=GlifWebSignIn&continue=https%3A%2F%2Fantigravity.google.com%2Fremote")
+        )
         let rejectedPathHint = try XCTUnwrap(
             RemoteURLValidator.detectSignInBlock(
                 url: rejectedPathURL,
                 title: "Sign in",
-                emailHint: nil,
-                returnURL: RemoteEndpoint.remoteAgentsURL
+                emailHint: "alice@example.com",
+                returnURL: nil
             )
         )
         XCTAssertEqual(rejectedPathHint.severity, .rejected)
+        XCTAssertEqual(rejectedPathHint.detectedURL, rejectedPathURL)
+        XCTAssertTrue(rejectedPathHint.suggestedSafariURL.absoluteString.contains("AccountChooser"))
+        XCTAssertTrue(rejectedPathHint.suggestedSafariURL.absoluteString.contains("alice%40example.com") ||
+                      rejectedPathHint.suggestedSafariURL.absoluteString.contains("alice@example.com"))
+        XCTAssertTrue(rejectedPathHint.suggestedSafariURL.absoluteString.contains("antigravity.google.com%2Fremote") ||
+                      rejectedPathHint.suggestedSafariURL.absoluteString.contains("antigravity.google.com/remote"))
 
-        // disallowed_useragent query yields .rejected severity.
+        // disallowed_useragent query yields .rejected severity (also on localized accounts.google.*).
         let disallowedQueryURL = try XCTUnwrap(
-            URL(string: "https://accounts.google.com/o/oauth2/v2/auth?error=disallowed_useragent")
+            URL(string: "https://accounts.google.com.hk/o/oauth2/v2/auth?error=disallowed_useragent")
         )
         let disallowedHint = try XCTUnwrap(
             RemoteURLValidator.detectSignInBlock(

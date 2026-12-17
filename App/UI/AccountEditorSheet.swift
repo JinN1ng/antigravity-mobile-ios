@@ -38,8 +38,7 @@ struct AccountEditorSheet: View {
     @State private var colorTag: AccountColorTag
     @State private var destinationChoice: StartDestinationChoice
     @State private var customURLText: String
-    @State private var viewportPreference: ViewportPreference
-    @State private var launchMode: AccountLaunchMode
+    private let preservedViewportPreference: ViewportPreference
 
     init(
         accountStore: AccountStore,
@@ -53,8 +52,7 @@ struct AccountEditorSheet: View {
         _displayName = State(initialValue: existingProfile?.displayName ?? "")
         _emailHint = State(initialValue: existingProfile?.emailHint ?? "")
         _colorTag = State(initialValue: existingProfile?.colorTag ?? .blue)
-        _viewportPreference = State(initialValue: existingProfile?.viewportPreference ?? .mobile)
-        _launchMode = State(initialValue: existingProfile?.launchMode ?? .embeddedContainer)
+        self.preservedViewportPreference = existingProfile?.viewportPreference ?? .mobile
 
         switch existingProfile?.startDestination {
         case .remoteAgents:
@@ -123,16 +121,15 @@ struct AccountEditorSheet: View {
                 identitySection
                 colorSection
                 destinationSection
-                experienceSection
             }
-            .navigationTitle(existingProfile == nil ? "添加账号容器" : "编辑账号容器")
+            .navigationTitle(existingProfile == nil ? "添加新账号" : "编辑账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("保存") { saveProfile() }
+                    Button(existingProfile == nil ? "创建并登录" : "保存") { saveProfile() }
                         .fontWeight(.semibold)
                         .disabled(!canSave)
                 }
@@ -153,7 +150,7 @@ struct AccountEditorSheet: View {
                 }
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(trimmedDisplayName.isEmpty ? "新账号容器" : trimmedDisplayName)
+                    Text(trimmedDisplayName.isEmpty ? "新账号" : trimmedDisplayName)
                         .font(.headline)
                         .foregroundStyle(palette.primaryText)
                     Text(trimmedEmailHint ?? destinationChoice.subtitle)
@@ -163,16 +160,6 @@ struct AccountEditorSheet: View {
                 }
 
                 Spacer()
-
-                Label(
-                    launchMode == .embeddedContainer ? "隔离容器" : "安全 Safari",
-                    systemImage: launchMode.systemImage
-                )
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(palette.elevatedSurface, in: Capsule())
-                .foregroundStyle(palette.secondaryText)
             }
             .padding(.vertical, 4)
         }
@@ -180,18 +167,18 @@ struct AccountEditorSheet: View {
 
     private var identitySection: some View {
         Section {
-            TextField("账号名称（如：工作 Workspace、个人）", text: $displayName)
+            TextField("账号名称（如：工作、个人小号）", text: $displayName)
                 .textInputAutocapitalization(.words)
                 .autocorrectionDisabled()
 
-            TextField("邮箱提示（可选，如 name@company.com）", text: $emailHint)
+            TextField("备注或邮箱（可选）", text: $emailHint)
                 .keyboardType(.emailAddress)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
         } header: {
-            Text("账号标识")
+            Text("账号信息")
         } footer: {
-            Text("邮箱提示仅用于界面识别与 Google 官方 AccountChooser 预填，本应用绝不保存密码或登录凭证。")
+            Text("创建后将立即打开独立登录空间并加载 antigravity.google.com，本应用绝不保存密码。")
         }
     }
 
@@ -285,30 +272,6 @@ struct AccountEditorSheet: View {
         }
     }
 
-    private var experienceSection: some View {
-        Section {
-            Picker("默认视口模式", selection: $viewportPreference) {
-                ForEach(ViewportPreference.allCases) { mode in
-                    Label(mode == .mobile ? "移动端视图（推荐）" : "桌面端视图", systemImage: mode.systemImage)
-                        .tag(mode)
-                }
-            }
-
-            Picker("默认打开方式", selection: $launchMode) {
-                ForEach(AccountLaunchMode.allCases) { mode in
-                    Label(mode == .embeddedContainer ? "独立隔离容器" : "安全 Safari 模式", systemImage: mode.systemImage)
-                        .tag(mode)
-                }
-            }
-        } header: {
-            Text("浏览与登录偏好")
-        } footer: {
-            Text(launchMode == .embeddedContainer
-                 ? "使用 iOS 17 独立 WKWebsiteDataStore 沙盒隔离 Cookie 与会话，适合高频多账号切换。"
-                 : "通过原生 SFSafariViewController 打开，完整兼容 Passkey、Face ID 与企业 Workspace SSO。")
-        }
-    }
-
     private func saveProfile() {
         guard let destination = resolvedDestination, !trimmedDisplayName.isEmpty else { return }
 
@@ -317,8 +280,8 @@ struct AccountEditorSheet: View {
             updated.emailHint = trimmedEmailHint
             updated.colorTag = colorTag
             updated.startDestination = destination
-            updated.viewportPreference = viewportPreference
-            updated.launchMode = launchMode
+            updated.viewportPreference = preservedViewportPreference
+            updated.launchMode = .embeddedContainer
             updated.updatedAt = Date()
             accountStore.updateProfile(updated)
             onSaved(updated)
@@ -328,8 +291,8 @@ struct AccountEditorSheet: View {
                 emailHint: trimmedEmailHint,
                 colorTag: colorTag,
                 startDestination: destination,
-                viewportPreference: viewportPreference,
-                launchMode: launchMode
+                viewportPreference: .mobile,
+                launchMode: .embeddedContainer
             )
             onSaved(created)
         }

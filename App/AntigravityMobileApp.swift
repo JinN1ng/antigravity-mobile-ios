@@ -22,7 +22,7 @@ struct AntigravityMobileApp: App {
 
     var body: some Scene {
         WindowGroup {
-            MainBrowserView(
+            RootContainerView(
                 accountStore: accountStore,
                 webManager: webManager,
                 networkMonitor: networkMonitor,
@@ -63,5 +63,24 @@ struct AntigravityMobileApp: App {
         case .failure(let error):
             incomingLinkError = error.localizedDescription
         }
+    }
+}
+
+private struct RootContainerView: View {
+    @ObservedObject var accountStore: AccountStore
+    @ObservedObject var webManager: WebContainerManager
+    @ObservedObject var networkMonitor: NetworkMonitor
+    @Binding var incomingLinkError: String?
+
+    @Environment(\.colorScheme) private var systemColorScheme
+
+    var body: some View {
+        MainBrowserView(
+            accountStore: accountStore,
+            webManager: webManager,
+            networkMonitor: networkMonitor,
+            incomingLinkError: $incomingLinkError,
+            systemColorScheme: systemColorScheme
+        )
     }
 }

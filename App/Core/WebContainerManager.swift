@@ -131,7 +131,7 @@ struct ContainerNavigationSession: Sendable {
         if basePolicy == .allowInContainer,
            !isNewWindow,
            scheme == "https",
-           !RemoteEndpoint.inContainerGoogleAuthHosts.contains(host),
+           !RemoteURLValidator.isGoogleAuthHost(host),
            !RemoteEndpoint.externalCompanionHosts.contains(host) {
             activeSSOHost = host
             return .allowInContainer
@@ -174,7 +174,7 @@ struct ContainerNavigationSession: Sendable {
         }
 
         if RemoteEndpoint.authPopupHosts.contains(host) ||
-            RemoteEndpoint.inContainerGoogleAuthHosts.contains(host) {
+            RemoteURLValidator.isGoogleAuthHost(host) {
             return .allowInPopup
         }
 
@@ -183,7 +183,7 @@ struct ContainerNavigationSession: Sendable {
                 return .allowInPopup
             }
             if let currentPopupHost = activePopupHost?.lowercased(),
-               RemoteEndpoint.inContainerGoogleAuthHosts.contains(currentPopupHost) ||
+               RemoteURLValidator.isGoogleAuthHost(currentPopupHost) ||
                    RemoteEndpoint.authPopupHosts.contains(currentPopupHost) {
                 activeSSOHost = host
                 return .allowInPopup
@@ -634,7 +634,6 @@ final class WebContainerManager: NSObject, ObservableObject {
         webView.scrollView.contentInsetAdjustmentBehavior = .automatic
         webView.allowsBackForwardNavigationGestures = true
         webView.allowsLinkPreview = true
-        webView.underPageBackgroundColor = Self.defaultUnderPageColor()
     }
 
     private func attachObservers(to webView: WKWebView, for profileID: UUID) {
@@ -654,7 +653,10 @@ final class WebContainerManager: NSObject, ObservableObject {
             webView.observe(\.isLoading, options: [.new]) { view, _ in notifyChange(view) },
             webView.observe(\.canGoBack, options: [.new]) { view, _ in notifyChange(view) },
             webView.observe(\.canGoForward, options: [.new]) { view, _ in notifyChange(view) },
-            webView.observe(\.themeColor, options: [.new]) { view, _ in notifyChange(view) }
+            webView.observe(\.themeColor, options: [.new]) { view, _ in notifyChange(view) },
+            webView.observe(\.underPageBackgroundColor, options: [.initial, .new]) { view, _ in
+                notifyChange(view)
+            }
         ]
     }
 
@@ -694,15 +696,6 @@ final class WebContainerManager: NSObject, ObservableObject {
     private func handleWebViewStateChange(_ webView: WKWebView, for profileID: UUID) {
         guard webViewPool[profileID] === webView else { return }
 
-        if let themeColor = webView.themeColor,
-           let rgba = Self.rgbaColor(from: themeColor) {
-            webView.underPageBackgroundColor = rgba.isDark
-                ? UIColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
-                : themeColor
-        } else {
-            webView.underPageBackgroundColor = Self.defaultUnderPageColor()
-        }
-
         if let currentURL = webView.url,
            case .success(let validURL) = RemoteURLValidator.validateHandoffURL(currentURL.absoluteString) {
             lastValidAntigravityURLByProfile[profileID] = validURL
@@ -730,6 +723,15 @@ final class WebContainerManager: NSObject, ObservableObject {
             resolvedTitle = "Antigravity"
         }
 
+        let traits = webView.traitCollection
+        let resolvedUnderPageColor: RGBAColor?
+        if let candidate = Self.rgbaColor(from: webView.underPageBackgroundColor, traitCollection: traits),
+           candidate.alpha >= 0.5 {
+            resolvedUnderPageColor = candidate
+        } else {
+            resolvedUnderPageColor = nil
+        }
+
         let fallbackURL = resetTransientErrors ? profile?.resumeOrStartURL : snapshot.currentURL
         snapshot = BrowserSnapshot(
             profileID: profileID,
@@ -739,7 +741,8 @@ final class WebContainerManager: NSObject, ObservableObject {
             isLoading: webView.isLoading,
             canGoBack: webView.canGoBack,
             canGoForward: webView.canGoForward,
-            themeColor: Self.rgbaColor(from: webView.themeColor),
+            themeColor: Self.rgbaColor(from: webView.themeColor, traitCollection: traits),
+            underPageColor: resolvedUnderPageColor,
             lastNavigationError: resetTransientErrors ? nil : snapshot.lastNavigationError,
             didHitCrashCircuitBreaker: resetTransientErrors ? false : snapshot.didHitCrashCircuitBreaker
         )
@@ -817,21 +820,30 @@ final class WebContainerManager: NSObject, ObservableObject {
         }
     }
 
-    private static func rgbaColor(from uiColor: UIColor?) -> RGBAColor? {
+    private static func rgbaColor(
+        from uiColor: UIColor?,
+        traitCollection: UITraitCollection? = nil
+    ) -> RGBAColor? {
         guard let uiColor else { return nil }
+        let resolvedColor: UIColor
+        if let traitCollection, traitCollection.userInterfaceStyle != .unspecified {
+            resolvedColor = uiColor.resolvedColor(with: traitCollection)
+        } else {
+            resolvedColor = uiColor.resolvedColor(with: UITraitCollection.current)
+        }
         var r: CGFloat = 0
         var g: CGFloat = 0
         var b: CGFloat = 0
         var a: CGFloat = 0
-        if uiColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
+        if resolvedColor.getRed(&r, green: &g, blue: &b, alpha: &a) {
             return RGBAColor(red: Double(r), green: Double(g), blue: Double(b), alpha: Double(a))
         }
         var white: CGFloat = 0
-        if uiColor.getWhite(&white, alpha: &a) {
+        if resolvedColor.getWhite(&white, alpha: &a) {
             return RGBAColor(red: Double(white), green: Double(white), blue: Double(white), alpha: Double(a))
         }
         if let srgb = CGColorSpace(name: CGColorSpace.sRGB),
-           let converted = uiColor.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
+           let converted = resolvedColor.cgColor.converted(to: srgb, intent: .defaultIntent, options: nil),
            let components = converted.components,
            components.count >= 3 {
             let alpha = components.count >= 4 ? components[3] : converted.alpha
@@ -843,15 +855,6 @@ final class WebContainerManager: NSObject, ObservableObject {
             )
         }
         return nil
-    }
-
-    private static func defaultUnderPageColor() -> UIColor {
-        UIColor { traits in
-            if traits.userInterfaceStyle == .dark {
-                return UIColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0)
-            }
-            return UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
-        }
     }
 
     private static func temporaryDownloadsDirectory() -> URL {
@@ -952,7 +955,8 @@ extension WebContainerManager: WKNavigationDelegate {
         if let httpResponse = navigationResponse.response as? HTTPURLResponse,
            httpResponse.statusCode == 403,
            let responseURL = httpResponse.url,
-           responseURL.host?.lowercased() == "accounts.google.com",
+           let responseHost = responseURL.host,
+           RemoteURLValidator.isGoogleAccountsHost(responseHost),
            webView === activeWebView {
             let profile = accountStore.activeProfile
             let returnURL = lastValidAntigravityURLByProfile[profile.id] ?? profile.effectiveStartURL

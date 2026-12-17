@@ -36,7 +36,8 @@ struct WebPopupSheetView: View {
                 if let popupWebView = webManager.popupWebView {
                     WebContainerRepresentable(
                         webView: popupWebView,
-                        backgroundColor: canvasUIColor
+                        backgroundColor: canvasUIColor,
+                        systemColorScheme: systemColorScheme
                     )
                 } else {
                     VStack(spacing: 12) {

@@ -19,8 +19,8 @@ struct AntigravityPalette: Equatable, Sendable {
 
 enum AntigravityTheme: Sendable {
     enum DarkHex {
-        static let canvas = "#000000"
-        static let chrome = "#000000"
+        static let canvas = "#070709"
+        static let chrome = "#070709"
         static let elevated = "#141416"
         static let secondary = "#1E1E22"
         static let onSurface = "#E3E3E3"
@@ -96,7 +96,14 @@ enum AntigravityTheme: Sendable {
         return colorScheme == .dark ? dark : light
     }
 
-    static func resolvedChromeColor(for colorScheme: ColorScheme, webThemeColor: RGBAColor?) -> Color {
+    static func resolvedChromeColor(
+        for colorScheme: ColorScheme,
+        webThemeColor: RGBAColor?,
+        underPageColor: RGBAColor? = nil
+    ) -> Color {
+        if let underPageColor, underPageColor.alpha >= 0.5 {
+            return underPageColor.swiftUIColor
+        }
         if webThemeColor?.isDark == true || (webThemeColor == nil && colorScheme == .dark) {
             return dark.chromeSurface
         }

@@ -31,6 +31,7 @@ struct BrowserSnapshot: Equatable, Sendable {
     var canGoBack: Bool
     var canGoForward: Bool
     var themeColor: RGBAColor?
+    var underPageColor: RGBAColor?
     var lastNavigationError: String?
     var didHitCrashCircuitBreaker: Bool
 
@@ -43,6 +44,7 @@ struct BrowserSnapshot: Equatable, Sendable {
         canGoBack: Bool = false,
         canGoForward: Bool = false,
         themeColor: RGBAColor? = nil,
+        underPageColor: RGBAColor? = nil,
         lastNavigationError: String? = nil,
         didHitCrashCircuitBreaker: Bool = false
     ) {
@@ -54,6 +56,7 @@ struct BrowserSnapshot: Equatable, Sendable {
         self.canGoBack = canGoBack
         self.canGoForward = canGoForward
         self.themeColor = themeColor
+        self.underPageColor = underPageColor
         self.lastNavigationError = lastNavigationError
         self.didHitCrashCircuitBreaker = didHitCrashCircuitBreaker
     }

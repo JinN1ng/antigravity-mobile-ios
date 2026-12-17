@@ -3,24 +3,56 @@ import UIKit
 import WebKit
 
 struct WebContainerRepresentable: UIViewRepresentable {
-    let webView: WKWebView?
-    let backgroundColor: UIColor
+    final class HostView: UIView {
+        var fallbackColorScheme: ColorScheme = .dark
 
-    init(webView: WKWebView?, backgroundColor: UIColor) {
-        self.webView = webView
-        self.backgroundColor = backgroundColor
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            syncSystemInterfaceStyle()
+        }
+
+        func syncSystemInterfaceStyle() {
+            let targetStyle: UIUserInterfaceStyle
+            if let screenStyle = window?.windowScene?.screen.traitCollection.userInterfaceStyle,
+               screenStyle != .unspecified {
+                targetStyle = screenStyle
+            } else {
+                targetStyle = fallbackColorScheme == .dark ? .dark : .light
+            }
+            if overrideUserInterfaceStyle != targetStyle {
+                overrideUserInterfaceStyle = targetStyle
+            }
+        }
     }
 
-    func makeUIView(context: Context) -> UIView {
-        let hostView = UIView(frame: .zero)
+    let webView: WKWebView?
+    let backgroundColor: UIColor
+    let systemColorScheme: ColorScheme
+
+    init(
+        webView: WKWebView?,
+        backgroundColor: UIColor,
+        systemColorScheme: ColorScheme = .dark
+    ) {
+        self.webView = webView
+        self.backgroundColor = backgroundColor
+        self.systemColorScheme = systemColorScheme
+    }
+
+    func makeUIView(context: Context) -> HostView {
+        let hostView = HostView(frame: .zero)
         hostView.backgroundColor = backgroundColor
         hostView.clipsToBounds = true
+        hostView.fallbackColorScheme = systemColorScheme
+        hostView.syncSystemInterfaceStyle()
         attach(webView, to: hostView)
         return hostView
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: HostView, context: Context) {
         uiView.backgroundColor = backgroundColor
+        uiView.fallbackColorScheme = systemColorScheme
+        uiView.syncSystemInterfaceStyle()
         attach(webView, to: uiView)
     }
 
@@ -53,7 +85,6 @@ struct WebContainerRepresentable: UIViewRepresentable {
             targetWebView.isOpaque = false
             targetWebView.backgroundColor = .clear
             targetWebView.scrollView.backgroundColor = .clear
-            targetWebView.underPageBackgroundColor = backgroundColor
             targetWebView.scrollView.contentInsetAdjustmentBehavior = .automatic
         }
     }

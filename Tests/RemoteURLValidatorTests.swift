@@ -241,4 +241,45 @@ final class RemoteURLValidatorTests: XCTestCase {
         XCTAssertLessThanOrEqual(shortened.count, 180)
         XCTAssertTrue(shortened.hasSuffix(".json"))
     }
+
+    func testGoogleAuthHostHelperAllowsLocalizedAuthAndRejectsCompanionsOrSpoofs() {
+        let allowedAuthHosts = [
+            "accounts.google.com",
+            "accounts.google.com.hk",
+            "accounts.google.co.jp",
+            "accounts.google.co.uk",
+            "accounts.google.de",
+            "ogs.google.com",
+            "consent.google.com",
+            "consent.youtube.com",
+            "families.google.com",
+            "g.co",
+            "identitytoolkit.googleapis.com",
+            "ssl.gstatic.com"
+        ]
+        for host in allowedAuthHosts {
+            XCTAssertTrue(
+                RemoteURLValidator.isGoogleAuthHost(host),
+                "Expected Google auth host to stay in container: \(host)"
+            )
+        }
+
+        let rejectedHosts = [
+            "antigravity.google",
+            "support.google.com",
+            "one.google.com",
+            "admin.google.com",
+            "gemini.admin.google.com",
+            "accounts.google.com.evil.example",
+            "accounts.google.evil.com",
+            "evil.example",
+            ""
+        ]
+        for host in rejectedHosts {
+            XCTAssertFalse(
+                RemoteURLValidator.isGoogleAuthHost(host),
+                "Expected non-auth or companion host to NOT match isGoogleAuthHost: \(host)"
+            )
+        }
+    }
 }

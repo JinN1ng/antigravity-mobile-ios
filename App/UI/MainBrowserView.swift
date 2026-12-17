@@ -18,8 +18,9 @@ enum AppChromeStyle: String, CaseIterable, Identifiable, Sendable {
 }
 
 struct MainBrowserView: View {
-    private static let orbSize: CGFloat = 42
+    private static let orbSize: CGFloat = 44
     private static let orbEdgeInset: CGFloat = 12
+    private static let orbTapThreshold: CGFloat = 8
     private static let orbMinVerticalRatio: Double = 0.14
     private static let orbMaxVerticalRatio: Double = 0.82
     private static let orbDefaultVerticalRatio: Double = 0.72
@@ -36,12 +37,12 @@ struct MainBrowserView: View {
     @ObservedObject var webManager: WebContainerManager
     @ObservedObject var networkMonitor: NetworkMonitor
     @Binding var incomingLinkError: String?
+    let systemColorScheme: ColorScheme
 
-    @Environment(\.colorScheme) private var systemColorScheme
-    @Environment(\.openURL) private var openURL
     @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("antigravity.chromeStyle") private var chromeStyleRaw: String = AppChromeStyle.floatingOrb.rawValue
+    @AppStorage("antigravity.edgeToEdgeFullScreen") private var edgeToEdgeFullScreen: Bool = true
     @AppStorage("antigravity.keepScreenAwake") private var keepScreenAwake: Bool = false
     @AppStorage("antigravity.orbOnTrailing") private var orbOnTrailing: Bool = true
     @AppStorage("antigravity.orbVerticalRatio") private var orbVerticalRatio: Double = 0.72
@@ -50,6 +51,7 @@ struct MainBrowserView: View {
     @State private var pendingAfterSheetDismiss: (() -> Void)?
     @State private var dialogPromptText: String = ""
     @State private var orbDragOffset: CGSize = .zero
+    @State private var isOrbPressed: Bool = false
     @State private var isOrbDragging: Bool = false
     @State private var isOrbAwake: Bool = true
     @State private var orbDimTask: Task<Void, Never>?
@@ -63,35 +65,49 @@ struct MainBrowserView: View {
         accountStore.activeProfile
     }
 
+    private var resolvedBackdropRGBA: RGBAColor? {
+        if let underPage = webManager.snapshot.underPageColor, underPage.alpha > 0.5 {
+            return underPage
+        }
+        return nil
+    }
+
     private var effectiveColorScheme: ColorScheme {
-        if let webTheme = webManager.snapshot.themeColor {
-            return webTheme.isDark ? .dark : .light
+        if let bg = resolvedBackdropRGBA {
+            return bg.isDark ? .dark : .light
         }
         return systemColorScheme
     }
 
     private var palette: AntigravityPalette {
-        AntigravityTheme.palette(
-            for: systemColorScheme,
-            webThemeColor: webManager.snapshot.themeColor
-        )
+        AntigravityTheme.palette(for: effectiveColorScheme)
+    }
+
+    private var backdropColor: Color {
+        if let bg = resolvedBackdropRGBA {
+            return bg.swiftUIColor
+        }
+        return palette.canvasBackground
     }
 
     private var chromeColor: Color {
         AntigravityTheme.resolvedChromeColor(
             for: systemColorScheme,
-            webThemeColor: webManager.snapshot.themeColor
+            webThemeColor: webManager.snapshot.themeColor,
+            underPageColor: resolvedBackdropRGBA
         )
     }
 
     private var webCanvasUIColor: UIColor {
-        if effectiveColorScheme == .dark {
-            return UIColor(AntigravityTheme.dark.canvasBackground)
-        }
-        if let webTheme = webManager.snapshot.themeColor {
-            return UIColor(webTheme.swiftUIColor)
-        }
-        return UIColor(palette.canvasBackground)
+        UIColor(backdropColor)
+    }
+
+    private var isFullEdgeToEdgeActive: Bool {
+        chromeStyle == .floatingOrb && edgeToEdgeFullScreen
+    }
+
+    private var webIgnoredSafeAreaEdges: Edge.Set {
+        isFullEdgeToEdgeActive ? [.top, .bottom] : .bottom
     }
 
     private var safariBarTintUIColor: UIColor {
@@ -166,12 +182,12 @@ struct MainBrowserView: View {
             }
 
             ZStack(alignment: .bottom) {
-                palette.canvasBackground
-
                 WebContainerRepresentable(
                     webView: webManager.activeWebView,
-                    backgroundColor: webCanvasUIColor
+                    backgroundColor: webCanvasUIColor,
+                    systemColorScheme: systemColorScheme
                 )
+                .ignoresSafeArea(.container, edges: webIgnoredSafeAreaEdges)
 
                 if chromeStyle == .floatingOrb && !webManager.snapshot.didHitCrashCircuitBreaker {
                     floatingAccountOrbLayer
@@ -195,7 +211,10 @@ struct MainBrowserView: View {
                 }
             }
         }
-        .background(palette.canvasBackground.ignoresSafeArea())
+        .background(backdropColor.ignoresSafeArea())
+        // Drive status-bar contrast from the live rendered page color; return nil when unsampled
+        // so SwiftUI follows the native iOS appearance without sticking on a prior override.
+        .preferredColorScheme(resolvedBackdropRGBA == nil ? nil : effectiveColorScheme)
         .background(modalPresenterAnchors)
         .sheet(item: $activeSheet, onDismiss: flushPendingSheetAction) { sheet in
             switch sheet {
@@ -203,11 +222,7 @@ struct MainBrowserView: View {
                 AccountSwitcherSheet(
                     accountStore: accountStore,
                     webManager: webManager,
-                    onRequestSecureSafari: { url, useChooser in
-                        pendingAfterSheetDismiss = {
-                            webManager.openInSecureSafari(url: url, useAccountChooser: useChooser)
-                        }
-                    },
+                    keepScreenAwake: $keepScreenAwake,
                     onActivateProfileAfterDismiss: { profile in
                         pendingAfterSheetDismiss = {
                             webManager.activateProfile(profile)
@@ -239,6 +254,7 @@ struct MainBrowserView: View {
                     accountStore: accountStore,
                     webManager: webManager,
                     chromeStyleRaw: $chromeStyleRaw,
+                    edgeToEdgeFullScreen: $edgeToEdgeFullScreen,
                     keepScreenAwake: $keepScreenAwake,
                     onRequestSecureSafari: { url in
                         pendingAfterSheetDismiss = {
@@ -453,64 +469,83 @@ struct MainBrowserView: View {
             let currentX = min(max(restX + orbDragOffset.width, dragMinX), dragMaxX)
             let currentY = min(max(restY + orbDragOffset.height, safeMinY), safeMaxY)
 
-            let dragGesture = DragGesture(
-                minimumDistance: 6,
-                coordinateSpace: CoordinateSpace.global
+            let orbGesture = DragGesture(
+                minimumDistance: 0,
+                coordinateSpace: .global
             )
             .updating($isOrbGestureActive) { _, state, _ in
                 state = true
             }
             .onChanged { value in
-                if !isOrbDragging {
-                    isOrbDragging = true
+                if !isOrbPressed {
+                    isOrbPressed = true
                     wakeOrb(autoDim: false)
                 }
-                orbDragOffset = value.translation
+                let distance = hypot(value.translation.width, value.translation.height)
+                if isOrbDragging || distance > Self.orbTapThreshold {
+                    if !isOrbDragging {
+                        isOrbDragging = true
+                    }
+                    orbDragOffset = value.translation
+                }
             }
             .onEnded { value in
-                let finalX = restX + value.translation.width
-                let finalY = restY + value.translation.height
-                let snapToTrailing = finalX >= width / 2
-                let nextRatio = height > 0
-                    ? Self.clampedOrbRatio(Double(finalY / height))
-                    : Self.orbDefaultVerticalRatio
-                isOrbDragging = false
-                withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
-                    orbOnTrailing = snapToTrailing
-                    orbVerticalRatio = nextRatio
+                let distance = hypot(value.translation.width, value.translation.height)
+                let wasDragging = isOrbDragging
+                isOrbPressed = false
+
+                if !wasDragging && distance <= Self.orbTapThreshold {
+                    isOrbDragging = false
                     orbDragOffset = .zero
+                    openAccountSwitcherFromOrb()
+                } else {
+                    let finalX = restX + value.translation.width
+                    let finalY = restY + value.translation.height
+                    let snapToTrailing = finalX >= width / 2
+                    let nextRatio = height > 0
+                        ? Self.clampedOrbRatio(Double(finalY / height))
+                        : Self.orbDefaultVerticalRatio
+                    isOrbDragging = false
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                        orbOnTrailing = snapToTrailing
+                        orbVerticalRatio = nextRatio
+                        orbDragOffset = .zero
+                    }
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                    wakeOrb(autoDim: true)
                 }
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                wakeOrb(autoDim: true)
             }
 
-            Button {
-                openAccountSwitcherFromOrb()
-            } label: {
+            ZStack(alignment: .topLeading) {
                 floatingOrbLabel
+                    .contentShape(Circle())
+                    .scaleEffect(isOrbPressed && !isOrbDragging ? 0.90 : 1.0)
+                    .opacity(isOrbPressed || isOrbDragging || isOrbAwake ? 0.94 : 0.50)
+                    .animation(.easeOut(duration: 0.12), value: isOrbPressed)
+                    .gesture(orbGesture)
+                    .offset(x: currentX - halfOrb, y: currentY - halfOrb)
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityAddTraits(.isButton)
+                    .accessibilityLabel("账号与实用工具菜单，当前为 \(activeProfile.displayName)")
+                    .accessibilityHint("轻点打开账号与工具面板，拖动可吸附左右边缘")
+                    .accessibilityAction {
+                        openAccountSwitcherFromOrb()
+                    }
             }
-            .buttonStyle(.plain)
-            .contentShape(Circle())
-            .contentShape(.contextMenuPreview, Circle())
-            .contextMenu {
-                orbContextMenuItems
-            }
-            .highPriorityGesture(dragGesture)
-            .opacity(isOrbDragging || isOrbAwake ? 0.94 : 0.40)
-            .accessibilityLabel("账号与快捷菜单，当前为 \(activeProfile.displayName)")
-            .accessibilityHint("轻点切换账号，长按打开快捷操作，拖动可吸附左右边缘")
-            .position(x: currentX, y: currentY)
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
         }
         .onAppear {
             wakeOrb(autoDim: true)
         }
         .onDisappear {
+            isOrbPressed = false
             isOrbDragging = false
             orbDragOffset = .zero
             cancelOrbDim()
         }
         .onChange(of: isOrbGestureActive) { _, active in
-            if !active && isOrbDragging {
+            if !active && (isOrbPressed || isOrbDragging) {
+                isOrbPressed = false
                 isOrbDragging = false
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
                     orbDragOffset = .zero
@@ -535,10 +570,10 @@ struct MainBrowserView: View {
 
             Circle()
                 .fill(activeProfile.colorTag.color(for: effectiveColorScheme))
-                .frame(width: 24, height: 24)
+                .frame(width: 26, height: 26)
                 .overlay {
                     Text(activeProfile.initials)
-                        .font(.system(size: 11, weight: .bold))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(effectiveColorScheme == .dark ? Color.black : Color.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.75)
@@ -549,7 +584,7 @@ struct MainBrowserView: View {
             Circle()
                 .strokeBorder(
                     effectiveColorScheme == .dark
-                        ? Color.white.opacity(0.22)
+                        ? Color.white.opacity(0.24)
                         : Color.black.opacity(0.14),
                     lineWidth: 0.75
                 )
@@ -560,72 +595,6 @@ struct MainBrowserView: View {
             x: 0,
             y: 3
         )
-    }
-
-    @ViewBuilder
-    private var orbContextMenuItems: some View {
-        if webManager.snapshot.canGoBack {
-            Button {
-                wakeOrb()
-                webManager.goBack()
-            } label: {
-                Label("后退", systemImage: "chevron.left")
-            }
-        }
-
-        if webManager.snapshot.canGoForward {
-            Button {
-                wakeOrb()
-                webManager.goForward()
-            } label: {
-                Label("前进", systemImage: "chevron.right")
-            }
-        }
-
-        if webManager.snapshot.canGoBack || webManager.snapshot.canGoForward {
-            Divider()
-        }
-
-        Button {
-            wakeOrb()
-            webManager.reload()
-        } label: {
-            Label("刷新页面", systemImage: "arrow.clockwise")
-        }
-
-        Button {
-            wakeOrb()
-            let nextMode = accountStore.toggleViewportPreference(for: activeProfile.id)
-            webManager.applyViewportPreference(nextMode, for: activeProfile.id)
-        } label: {
-            Label(
-                activeProfile.viewportPreference == .mobile ? "切换为桌面视图" : "切换为移动视图",
-                systemImage: activeProfile.viewportPreference.toggled.systemImage
-            )
-        }
-
-        Button {
-            wakeOrb()
-            activeSheet = .quickJump
-        } label: {
-            Label("快捷跳转与链接", systemImage: "link")
-        }
-
-        Button {
-            wakeOrb()
-            webManager.openInSecureSafari(useAccountChooser: true)
-        } label: {
-            Label("安全 Safari 模式", systemImage: "safari")
-        }
-
-        Divider()
-
-        Button {
-            wakeOrb()
-            activeSheet = .settings
-        } label: {
-            Label("设置与配置指南", systemImage: "gearshape")
-        }
     }
 
     private var offlineBanner: some View {
@@ -666,66 +635,39 @@ struct MainBrowserView: View {
     }
 
     private func signInFallbackBanner(for hint: SignInBlockHint) -> some View {
-        let isRejected = hint.severity == .rejected
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.errorAccent)
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: isRejected ? "exclamationmark.shield.fill" : "person.crop.circle.badge.checkmark")
-                    .font(.subheadline)
-                    .foregroundStyle(isRejected ? palette.errorAccent : palette.accent)
-                    .padding(.top, 1)
+            Text("登录受限，可改用 Safari 完成")
+                .font(.caption)
+                .foregroundStyle(palette.primaryText)
+                .lineLimit(1)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(isRejected ? "Google 安全登录提示 · 推荐安全 Safari 模式" : "合规登录提示")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.primaryText)
+            Spacer(minLength: 4)
 
-                    Text("Google 安全政策可能限制内嵌视图登录或 Passkey 验证（\(hint.title)）。可一键切换至官方安全 Safari 模式，完整支持 AccountChooser、Face ID 与企业 SSO。")
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryText)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 4)
-
-                Button {
-                    webManager.dismissSignInHint()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(palette.secondaryText)
-                        .frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭登录提示")
+            Button("Safari 打开") {
+                webManager.openInSecureSafari(url: hint.suggestedSafariURL, useAccountChooser: false)
             }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(palette.accent)
+            .buttonStyle(.plain)
 
-            HStack(spacing: 8) {
-                Button {
-                    webManager.openInSecureSafari(url: hint.suggestedSafariURL, useAccountChooser: false)
-                } label: {
-                    Label("安全 Safari 模式登录", systemImage: "safari.fill")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .tint(palette.accent)
-
-                Button {
-                    openURL(hint.suggestedSafariURL)
-                } label: {
-                    Label("在 Safari 中打开 (支持 PWA 推送)", systemImage: "arrow.up.right.square")
-                        .font(.caption2.weight(.medium))
-                        .lineLimit(1)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+            Button {
+                webManager.dismissSignInHint()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(palette.secondaryText)
+                    .frame(width: 24, height: 24)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭登录提示")
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(isRejected ? palette.warningSurface : palette.elevatedSurface)
+        .padding(.vertical, 6)
+        .background(palette.warningSurface)
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(palette.outline)
@@ -775,7 +717,7 @@ struct MainBrowserView: View {
                 .strokeBorder(palette.outline, lineWidth: 1)
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(palette.canvasBackground.opacity(0.92))
+        .background(backdropColor.opacity(0.92))
     }
 
     private func downloadToast(for notice: DownloadNotice) -> some View {
@@ -856,7 +798,7 @@ struct MainBrowserView: View {
         guard autoDim else { return }
         orbDimTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(2500))
-            guard !Task.isCancelled, !isOrbDragging else { return }
+            guard !Task.isCancelled, !isOrbDragging, !isOrbPressed else { return }
             withAnimation(.easeInOut(duration: 0.35)) {
                 isOrbAwake = false
             }

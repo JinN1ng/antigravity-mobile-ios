@@ -4,8 +4,8 @@ import XCTest
 
 final class ModelsAndThemeTests: XCTestCase {
     func testAntigravityThemeHexTokensMatchVerifiedGM3Spec() {
-        XCTAssertEqual(AntigravityTheme.DarkHex.canvas, "#000000")
-        XCTAssertEqual(AntigravityTheme.DarkHex.chrome, "#000000")
+        XCTAssertEqual(AntigravityTheme.DarkHex.canvas, "#070709")
+        XCTAssertEqual(AntigravityTheme.DarkHex.chrome, "#070709")
         XCTAssertEqual(AntigravityTheme.DarkHex.elevated, "#141416")
         XCTAssertEqual(AntigravityTheme.DarkHex.secondary, "#1E1E22")
         XCTAssertEqual(AntigravityTheme.DarkHex.primary, "#A8C7FA")
@@ -41,18 +41,37 @@ final class ModelsAndThemeTests: XCTestCase {
         XCTAssertEqual(AntigravityTheme.palette(for: .light, webThemeColor: nil), AntigravityTheme.light)
     }
 
-    func testResolvedChromeColorUsesPureOLEDBlackInDarkMode() {
+    func testResolvedChromeColorUsesDarkCanvasAndSupportsUnderPageColor() {
         let darkGrayMeta = RGBAColor(red: 0x1F / 255.0, green: 0x1F / 255.0, blue: 0x1F / 255.0)
         let lightMeta = RGBAColor(red: 0xF8 / 255.0, green: 0xF9 / 255.0, blue: 0xFC / 255.0)
-        let pureBlack = Color(hex: "#000000")
+        let darkCanvas = Color(hex: "#070709")
+        let lightOverlayUnderPage = RGBAColor(red: 0xF0 / 255.0, green: 0xF4 / 255.0, blue: 0xF9 / 255.0)
+        let transparentUnderPage = RGBAColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.0)
 
-        XCTAssertEqual(AntigravityTheme.dark.chromeSurface, pureBlack)
-        XCTAssertEqual(AntigravityTheme.resolvedChromeColor(for: .dark, webThemeColor: darkGrayMeta), pureBlack)
-        XCTAssertEqual(AntigravityTheme.resolvedChromeColor(for: .light, webThemeColor: darkGrayMeta), pureBlack)
-        XCTAssertEqual(AntigravityTheme.resolvedChromeColor(for: .dark, webThemeColor: nil), pureBlack)
+        XCTAssertEqual(AntigravityTheme.dark.canvasBackground, darkCanvas)
+        XCTAssertEqual(AntigravityTheme.dark.chromeSurface, darkCanvas)
+        XCTAssertEqual(AntigravityTheme.resolvedChromeColor(for: .dark, webThemeColor: darkGrayMeta), darkCanvas)
+        XCTAssertEqual(AntigravityTheme.resolvedChromeColor(for: .light, webThemeColor: darkGrayMeta), darkCanvas)
+        XCTAssertEqual(AntigravityTheme.resolvedChromeColor(for: .dark, webThemeColor: nil), darkCanvas)
         XCTAssertNotEqual(
             AntigravityTheme.resolvedChromeColor(for: .dark, webThemeColor: darkGrayMeta),
             darkGrayMeta.swiftUIColor
+        )
+        XCTAssertEqual(
+            AntigravityTheme.resolvedChromeColor(
+                for: .dark,
+                webThemeColor: darkGrayMeta,
+                underPageColor: lightOverlayUnderPage
+            ),
+            lightOverlayUnderPage.swiftUIColor
+        )
+        XCTAssertEqual(
+            AntigravityTheme.resolvedChromeColor(
+                for: .dark,
+                webThemeColor: nil,
+                underPageColor: transparentUnderPage
+            ),
+            darkCanvas
         )
         XCTAssertEqual(
             AntigravityTheme.resolvedChromeColor(for: .light, webThemeColor: nil),
@@ -133,14 +152,19 @@ final class ModelsAndThemeTests: XCTestCase {
         let empty = BrowserSnapshot.empty
         XCTAssertNil(empty.profileID)
         XCTAssertNil(empty.currentURL)
+        XCTAssertNil(empty.underPageColor)
         XCTAssertEqual(empty.pageTitle, "Antigravity")
         XCTAssertEqual(empty.displayHost, RemoteEndpoint.primaryHost)
         XCTAssertFalse(empty.isLoading)
         XCTAssertFalse(empty.didHitCrashCircuitBreaker)
 
+        let sampledLight = RGBAColor(red: 0xF0 / 255.0, green: 0xF4 / 255.0, blue: 0xF9 / 255.0)
         let accountsSnapshot = BrowserSnapshot(
-            currentURL: try XCTUnwrap(URL(string: "https://accounts.google.com/ServiceLogin"))
+            currentURL: try XCTUnwrap(URL(string: "https://accounts.google.com/ServiceLogin")),
+            underPageColor: sampledLight
         )
         XCTAssertEqual(accountsSnapshot.displayHost, "accounts.google.com")
+        XCTAssertEqual(accountsSnapshot.underPageColor, sampledLight)
+        XCTAssertFalse(accountsSnapshot.underPageColor?.isDark ?? true)
     }
 }

@@ -97,6 +97,66 @@ enum RemoteURLValidator: Sendable {
         }
     }
 
+    /// Returns true for accounts.google.com and localized Google Account hosts
+    /// (e.g. accounts.google.com.hk, accounts.google.co.jp, accounts.google.co.uk, accounts.google.de).
+    static func isGoogleAccountsHost(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        if normalized == "accounts.google.com" {
+            return true
+        }
+        let prefix = "accounts.google."
+        guard normalized.hasPrefix(prefix) else { return false }
+        let suffix = normalized.dropFirst(prefix.count)
+        let labels = suffix.split(separator: ".", omittingEmptySubsequences: false)
+        let isASCIILetters: (Substring) -> Bool = { part in
+            !part.isEmpty && part.allSatisfy { $0.isASCII && $0.isLetter }
+        }
+        if labels.count == 1 {
+            return (2...3).contains(labels[0].count) && isASCIILetters(labels[0])
+        }
+        if labels.count == 2 {
+            return (labels[0] == "com" || labels[0] == "co") &&
+                labels[1].count == 2 &&
+                isASCIILetters(labels[1])
+        }
+        return false
+    }
+
+    /// Returns true for Google Sign-In, 2FA, consent, account switcher, and auth API hosts
+    /// that stay inside the isolated WKWebView container without bouncing to Safari.
+    static func isGoogleAuthHost(_ host: String) -> Bool {
+        let normalized = host.lowercased()
+        guard !normalized.isEmpty,
+              !RemoteEndpoint.externalCompanionHosts.contains(normalized) else {
+            return false
+        }
+
+        if RemoteEndpoint.inContainerGoogleAuthHosts.contains(normalized) {
+            return true
+        }
+        if isGoogleAccountsHost(normalized) {
+            return true
+        }
+        if normalized == "ogs.google.com" ||
+            normalized == "consent.google.com" ||
+            normalized == "consent.youtube.com" ||
+            normalized == "families.google.com" ||
+            normalized == "g.co" {
+            return true
+        }
+        if !normalized.hasPrefix("."),
+           normalized.count > ".googleapis.com".count,
+           normalized.hasSuffix(".googleapis.com") {
+            return true
+        }
+        if !normalized.hasPrefix("."),
+           normalized.count > ".gstatic.com".count,
+           normalized.hasSuffix(".gstatic.com") {
+            return true
+        }
+        return false
+    }
+
     /// Decides in-container load vs OAuth popup vs SFSafariViewController vs cancel.
     static func navigationPolicy(
         for url: URL,
@@ -122,14 +182,14 @@ enum RemoteURLValidator: Sendable {
         }
 
         if RemoteEndpoint.inContainerPrimaryHosts.contains(host) ||
-            RemoteEndpoint.inContainerGoogleAuthHosts.contains(host) {
+            isGoogleAuthHost(host) {
             return isNewWindow ? .openAuthPopup(url) : .allowInContainer
         }
 
         if !isNewWindow,
            scheme == "https",
            let activeHost = activeContainerHost?.lowercased(),
-           RemoteEndpoint.inContainerGoogleAuthHosts.contains(activeHost),
+           isGoogleAuthHost(activeHost),
            !RemoteEndpoint.externalCompanionHosts.contains(host) {
             return .allowInContainer
         }
@@ -141,22 +201,17 @@ enum RemoteURLValidator: Sendable {
         return .openInSafari(url)
     }
 
-    /// Zero-DOM, URL/Title-only sign-in block detector for accounts.google.com.
+    /// Zero-DOM, URL/Title-only sign-in rejection detector for accounts.google.*.
+    /// Returns nil during normal Google sign-in and emits a hint only on explicit rejection.
     static func detectSignInBlock(
         url: URL?,
         title: String?,
         emailHint: String?,
         returnURL: URL?
     ) -> SignInBlockHint? {
-        guard let url, url.host?.lowercased() == "accounts.google.com" else {
+        guard let url, let host = url.host, isGoogleAccountsHost(host) else {
             return nil
         }
-
-        let resolvedContinueURL = resolveSafeContinueURL(preferred: returnURL, fallbackSourceURL: url)
-        let suggestedSafariURL = accountChooserURL(
-            emailHint: emailHint,
-            continueURL: resolvedContinueURL
-        )
 
         let lowerPath = url.path.lowercased()
         let lowerQuery = (url.query ?? "").lowercased()
@@ -173,22 +228,22 @@ enum RemoteURLValidator: Sendable {
                 lowerTitle.contains(keyword)
         }
 
-        if matchedRejectedPath || matchedRejectedKeyword {
-            return SignInBlockHint(
-                severity: .rejected,
-                detectedURL: url,
-                suggestedSafariURL: suggestedSafariURL,
-                title: "Google Sign-In Restricted in Embedded View",
-                message: "Google may restrict sign-in or Passkeys inside embedded views for security. Open Secure Safari View for full Google Account, Passkey, and Workspace SSO support."
-            )
+        guard matchedRejectedPath || matchedRejectedKeyword else {
+            return nil
         }
 
+        let resolvedContinueURL = resolveSafeContinueURL(preferred: returnURL, fallbackSourceURL: url)
+        let suggestedSafariURL = accountChooserURL(
+            emailHint: emailHint,
+            continueURL: resolvedContinueURL
+        )
+
         return SignInBlockHint(
-            severity: .informational,
+            severity: .rejected,
             detectedURL: url,
             suggestedSafariURL: suggestedSafariURL,
-            title: "Need Passkeys or Workspace SSO?",
-            message: "If Google restricts sign-in here or your account requires Passkeys or Security Keys, switch to Secure Safari View anytime."
+            title: "Google Sign-In Restricted in Embedded View",
+            message: "Google may restrict sign-in or Passkeys inside embedded views for security. Open Secure Safari View for full Google Account, Passkey, and Workspace SSO support."
         )
     }
 

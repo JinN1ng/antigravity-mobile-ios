@@ -29,7 +29,12 @@ enum RemoteEndpoint: Sendable {
         "auth.cloud.google",
         "sts.googleapis.com",
         "myaccount.google.com",
-        "gds.google.com"
+        "gds.google.com",
+        "ogs.google.com",
+        "consent.google.com",
+        "consent.youtube.com",
+        "families.google.com",
+        "g.co"
     ]
 
     static let externalCompanionHosts: Set<String> = [

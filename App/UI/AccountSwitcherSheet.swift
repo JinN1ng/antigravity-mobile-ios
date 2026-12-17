@@ -16,7 +16,7 @@ struct AccountSwitcherSheet: View {
 
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webManager: WebContainerManager
-    let onRequestSecureSafari: (URL?, Bool) -> Void
+    @Binding var keepScreenAwake: Bool
     let onActivateProfileAfterDismiss: (AccountProfile) -> Void
     let onRequestQuickJump: () -> Void
     let onRequestSettings: () -> Void
@@ -28,6 +28,7 @@ struct AccountSwitcherSheet: View {
     @State private var profilePendingSignOut: AccountProfile?
     @State private var profilePendingDeletion: AccountProfile?
     @State private var statusBanner: String?
+    @State private var toastDismissTask: Task<Void, Never>?
 
     private var palette: AntigravityPalette {
         AntigravityTheme.palette(for: colorScheme)
@@ -35,6 +36,22 @@ struct AccountSwitcherSheet: View {
 
     private var activeProfile: AccountProfile {
         accountStore.activeProfile
+    }
+
+    private var isOnRemoteAgents: Bool {
+        guard let currentURL = webManager.snapshot.currentURL,
+              currentURL.host?.lowercased() == RemoteEndpoint.primaryHost else {
+            return false
+        }
+        return currentURL.path.lowercased().hasPrefix("/remote")
+    }
+
+    private var isOnRemoteControl: Bool {
+        guard let currentURL = webManager.snapshot.currentURL,
+              currentURL.host?.lowercased() == RemoteEndpoint.primaryHost else {
+            return false
+        }
+        return !currentURL.path.lowercased().hasPrefix("/remote")
     }
 
     var body: some View {
@@ -46,11 +63,11 @@ struct AccountSwitcherSheet: View {
                             Image(systemName: "checkmark.circle.fill")
                                 .foregroundStyle(palette.successAccent)
                             Text(statusBanner)
-                                .font(.footnote)
+                                .font(.footnote.weight(.medium))
                                 .foregroundStyle(palette.primaryText)
                             Spacer()
                             Button {
-                                self.statusBanner = nil
+                                clearToast()
                             } label: {
                                 Image(systemName: "xmark")
                                     .font(.caption.weight(.semibold))
@@ -61,20 +78,24 @@ struct AccountSwitcherSheet: View {
                     }
                 }
 
-                quickActionsSection
-                profilesSection
-                addAccountSection
-                googleChooserSection
+                accountsSection
+                utilitiesSection
             }
-            .navigationTitle("账号容器")
+            .listStyle(.insetGrouped)
+            .navigationTitle("账号与工具")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Text("\(accountStore.profiles.count) 个隔离沙盒")
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-                }
-                ToolbarItem(placement: .confirmationAction) {
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    Button {
+                        onRequestSettings()
+                        dismiss()
+                    } label: {
+                        Image(systemName: "gearshape")
+                            .font(.body)
+                            .foregroundStyle(palette.secondaryText)
+                    }
+                    .accessibilityLabel("设置与配置指南")
+
                     Button("完成") { dismiss() }
                         .fontWeight(.semibold)
                 }
@@ -87,15 +108,12 @@ struct AccountSwitcherSheet: View {
                     }
                 case .edit(let profile):
                     AccountEditorSheet(accountStore: accountStore, existingProfile: profile) { updated in
-                        if updated.id == accountStore.activeProfileID {
-                            webManager.applyViewportPreference(updated.viewportPreference, for: updated.id)
-                        }
-                        statusBanner = "已更新「\(updated.displayName)」配置"
+                        showToast("已更新「\(updated.displayName)」")
                     }
                 }
             }
             .confirmationDialog(
-                "清除会话数据并登出？",
+                "退出登录并清除会话？",
                 isPresented: Binding(
                     get: { profilePendingSignOut != nil },
                     set: { if !$0 { profilePendingSignOut = nil } }
@@ -103,20 +121,20 @@ struct AccountSwitcherSheet: View {
                 titleVisibility: .visible
             ) {
                 if let target = profilePendingSignOut {
-                    Button("清除「\(target.displayName)」会话", role: .destructive) {
+                    Button("退出「\(target.displayName)」登录", role: .destructive) {
                         profilePendingSignOut = nil
-                        Task {
+                        Task { @MainActor in
                             await webManager.clearAllSiteData(for: target.id)
-                            statusBanner = "已清除「\(target.displayName)」的 Cookie 与会话数据"
+                            showToast("已退出「\(target.displayName)」的登录状态")
                         }
                     }
                 }
                 Button("取消", role: .cancel) { profilePendingSignOut = nil }
             } message: {
-                Text("将清空此隔离容器中的 Cookie 与本地存储并退出登录，但保留账号名称与书签。")
+                Text("将清除此账号的登录状态与本地会话数据，账号名称与书签会保留。")
             }
             .confirmationDialog(
-                "永久删除账号容器？",
+                "删除账号？",
                 isPresented: Binding(
                     get: { profilePendingDeletion != nil },
                     set: { if !$0 { profilePendingDeletion = nil } }
@@ -126,77 +144,264 @@ struct AccountSwitcherSheet: View {
                 if let target = profilePendingDeletion {
                     Button("删除「\(target.displayName)」", role: .destructive) {
                         profilePendingDeletion = nil
-                        Task {
+                        Task { @MainActor in
                             await webManager.deleteProfileAndDataStore(id: target.id)
-                            statusBanner = "已安全销毁「\(target.displayName)」的隔离沙盒"
+                            showToast("已删除账号「\(target.displayName)」")
                         }
                     }
                 }
                 Button("取消", role: .cancel) { profilePendingDeletion = nil }
             } message: {
-                Text("此操作将按安全释放顺序卸载 WebView 并从磁盘永久删除该账号的独立 WKWebsiteDataStore 沙盒数据。")
+                Text("将移除此账号及对应的本地登录数据，且无法恢复。")
             }
+            .onDisappear {
+                toastDismissTask?.cancel()
+                toastDismissTask = nil
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
+    }
+
+    private var accountsSection: some View {
+        Section {
+            ForEach(accountStore.profiles) { profile in
+                profileRow(for: profile)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            profilePendingDeletion = profile
+                        } label: {
+                            Label("删除账号", systemImage: "trash")
+                        }
+
+                        Button {
+                            editorMode = .edit(profile)
+                        } label: {
+                            Label("编辑", systemImage: "pencil")
+                        }
+                        .tint(palette.accent)
+                    }
+            }
+
+            Button {
+                editorMode = .create
+            } label: {
+                Label("添加新账号", systemImage: "plus.circle.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .padding(.vertical, 2)
+            }
+        } header: {
+            Text("切换账号")
         }
     }
 
-    private var quickActionsSection: some View {
+    private func profileRow(for profile: AccountProfile) -> some View {
+        let isActive = profile.id == accountStore.activeProfileID
+        let isDeleting = webManager.isDeletingProfileID == profile.id
+
+        return HStack(spacing: 12) {
+            Button {
+                activate(profile)
+            } label: {
+                HStack(spacing: 12) {
+                    ZStack {
+                        Circle()
+                            .fill(profile.colorTag.color(for: colorScheme))
+                            .frame(width: 36, height: 36)
+                        Text(profile.initials)
+                            .font(.subheadline.bold())
+                            .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(profile.displayName)
+                            .font(.body.weight(isActive ? .semibold : .regular))
+                            .foregroundStyle(palette.primaryText)
+                            .lineLimit(1)
+
+                        if let hint = profile.emailHint, !hint.isEmpty {
+                            Text(hint)
+                                .font(.caption)
+                                .foregroundStyle(palette.secondaryText)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(isDeleting)
+
+            if isDeleting {
+                ProgressView()
+                    .controlSize(.small)
+            } else {
+                if isActive {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(palette.accent)
+                }
+
+                Menu {
+                    Button {
+                        editorMode = .edit(profile)
+                    } label: {
+                        Label("编辑", systemImage: "pencil")
+                    }
+
+                    Divider()
+
+                    Button(role: .destructive) {
+                        profilePendingSignOut = profile
+                    } label: {
+                        Label("退出登录（清除会话）", systemImage: "rectangle.portrait.and.arrow.right")
+                    }
+
+                    Button(role: .destructive) {
+                        profilePendingDeletion = profile
+                    } label: {
+                        Label("删除账号", systemImage: "trash")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.title3)
+                        .foregroundStyle(palette.secondaryText)
+                        .frame(width: 30, height: 30)
+                }
+                .accessibilityLabel("管理 \(profile.displayName)")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var utilitiesSection: some View {
         let isDesktop = activeProfile.viewportPreference == .desktop
-        let isSafariMode = activeProfile.launchMode == .secureSafari
 
         return Section {
-            HStack(spacing: 8) {
-                quickActionButton(
-                    title: "刷新",
-                    systemImage: "arrow.clockwise"
-                ) {
-                    webManager.reload()
-                    dismiss()
+            VStack(spacing: 10) {
+                HStack(spacing: 10) {
+                    portalCardButton(
+                        title: "Remote Control",
+                        subtitle: "控电脑",
+                        systemImage: "desktopcomputer",
+                        isSelected: isOnRemoteControl
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        webManager.load(destination: .remoteControl)
+                        dismiss()
+                    }
+
+                    portalCardButton(
+                        title: "Remote Agents",
+                        subtitle: "云端",
+                        systemImage: "cloud",
+                        isSelected: isOnRemoteAgents
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        webManager.load(destination: .remoteAgents)
+                        dismiss()
+                    }
                 }
 
-                quickActionButton(
-                    title: isDesktop ? "移动视图" : "桌面视图",
-                    systemImage: activeProfile.viewportPreference.toggled.systemImage,
-                    isHighlighted: isDesktop
-                ) {
-                    let nextMode = accountStore.toggleViewportPreference(for: activeProfile.id)
-                    webManager.applyViewportPreference(nextMode, for: activeProfile.id)
-                    UISelectionFeedbackGenerator().selectionChanged()
-                    dismiss()
-                }
+                HStack(spacing: 8) {
+                    utilityGridButton(
+                        title: "粘贴链接",
+                        systemImage: "doc.on.clipboard"
+                    ) {
+                        handlePasteAndOpenLink()
+                    }
 
-                quickActionButton(
-                    title: "跳转",
-                    systemImage: "link"
-                ) {
-                    onRequestQuickJump()
-                    dismiss()
-                }
+                    utilityGridButton(
+                        title: isDesktop ? "桌面视图" : "移动视图",
+                        systemImage: activeProfile.viewportPreference.systemImage,
+                        isHighlighted: isDesktop
+                    ) {
+                        let nextMode = accountStore.toggleViewportPreference(for: activeProfile.id)
+                        webManager.applyViewportPreference(nextMode, for: activeProfile.id)
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        dismiss()
+                    }
 
-                quickActionButton(
-                    title: "Safari",
-                    systemImage: "safari",
-                    isHighlighted: isSafariMode
-                ) {
-                    onRequestSecureSafari(nil, true)
-                    dismiss()
-                }
+                    utilityGridButton(
+                        title: "复制链接",
+                        systemImage: "doc.on.doc"
+                    ) {
+                        copyCurrentPageURL()
+                    }
 
-                quickActionButton(
-                    title: "设置",
-                    systemImage: "gearshape"
-                ) {
-                    onRequestSettings()
-                    dismiss()
+                    utilityGridButton(
+                        title: "强刷页面",
+                        systemImage: "arrow.clockwise"
+                    ) {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        webManager.reload()
+                        dismiss()
+                    }
                 }
             }
             .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
             .listRowBackground(Color.clear)
+
+            Toggle(isOn: $keepScreenAwake) {
+                Label("保持屏幕常亮", systemImage: "sun.max")
+            }
         } header: {
-            Text("快捷操作")
+            Text("实用工具")
         }
     }
 
-    private func quickActionButton(
+    private func portalCardButton(
+        title: String,
+        subtitle: String,
+        systemImage: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.accent)
+                    .frame(width: 28, height: 28)
+                    .background(
+                        isSelected ? palette.accent.opacity(0.22) : palette.secondarySurface,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.primaryText)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                    Text(subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(isSelected ? palette.tonalHighlightText.opacity(0.85) : palette.secondaryText)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity)
+            .background(
+                isSelected ? palette.tonalHighlight : palette.elevatedSurface,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(palette.outline, lineWidth: 0.75)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(title) \(subtitle)")
+    }
+
+    private func utilityGridButton(
         title: String,
         systemImage: String,
         isHighlighted: Bool = false,
@@ -231,207 +436,46 @@ struct AccountSwitcherSheet: View {
         .accessibilityLabel(title)
     }
 
-    private var profilesSection: some View {
-        Section {
-            ForEach(accountStore.profiles) { profile in
-                profileRow(for: profile)
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                        Button(role: .destructive) {
-                            profilePendingDeletion = profile
-                        } label: {
-                            Label("删除", systemImage: "trash")
-                        }
+    private func handlePasteAndOpenLink() {
+        if let rawClipboard = UIPasteboard.general.string,
+           case .success(let validURL) = RemoteURLValidator.validateHandoffURL(rawClipboard) {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            webManager.load(url: validURL)
+            dismiss()
+            return
+        }
 
-                        Button {
-                            editorMode = .edit(profile)
-                        } label: {
-                            Label("编辑", systemImage: "pencil")
-                        }
-                        .tint(palette.accent)
-                    }
+        onRequestQuickJump()
+        dismiss()
+    }
+
+    private func copyCurrentPageURL() {
+        let targetURL = webManager.snapshot.currentURL ?? activeProfile.resumeOrStartURL
+        UIPasteboard.general.string = targetURL.absoluteString
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+        showToast("已复制当前页面链接")
+    }
+
+    private func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) {
+            statusBanner = message
+        }
+        toastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2200))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                statusBanner = nil
             }
-        } header: {
-            Text("隔离账号容器（iOS 17 独立沙盒）")
-        } footer: {
-            Text("每个账号拥有独立的 WKWebsiteDataStore 磁盘沙盒，Cookie、会话与浏览进度互不干扰。")
+            toastDismissTask = nil
         }
     }
 
-    private func profileRow(for profile: AccountProfile) -> some View {
-        let isActive = profile.id == accountStore.activeProfileID
-        let isDeleting = webManager.isDeletingProfileID == profile.id
-
-        return HStack(spacing: 12) {
-            Button {
-                activate(profile)
-            } label: {
-                HStack(spacing: 12) {
-                    ZStack {
-                        Circle()
-                            .fill(profile.colorTag.color(for: colorScheme))
-                            .frame(width: 38, height: 38)
-                        Text(profile.initials)
-                            .font(.subheadline.bold())
-                            .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
-                    }
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 6) {
-                            Text(profile.displayName)
-                                .font(.body.weight(isActive ? .semibold : .regular))
-                                .foregroundStyle(palette.primaryText)
-                                .lineLimit(1)
-
-                            if isActive {
-                                Text("当前")
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(palette.tonalHighlight, in: Capsule())
-                                    .foregroundStyle(palette.tonalHighlightText)
-                            }
-                        }
-
-                        HStack(spacing: 6) {
-                            if let hint = profile.emailHint, !hint.isEmpty {
-                                Text(hint)
-                                    .lineLimit(1)
-                                Text("·")
-                            }
-                            Text(profile.startDestination.displayTitle)
-                                .lineLimit(1)
-                        }
-                        .font(.caption)
-                        .foregroundStyle(palette.secondaryText)
-
-                        HStack(spacing: 8) {
-                            Label(
-                                profile.launchMode == .embeddedContainer ? "隔离容器" : "安全 Safari",
-                                systemImage: profile.launchMode.systemImage
-                            )
-                            Label(
-                                profile.viewportPreference == .mobile ? "移动端" : "桌面端",
-                                systemImage: profile.viewportPreference.systemImage
-                            )
-                        }
-                        .font(.caption2)
-                        .foregroundStyle(palette.secondaryText)
-                    }
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(isDeleting)
-
-            Spacer(minLength: 4)
-
-            if isDeleting {
-                ProgressView()
-                    .controlSize(.small)
-            } else {
-                if isActive {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.title3)
-                        .foregroundStyle(palette.accent)
-                }
-
-                Menu {
-                    Button {
-                        editorMode = .edit(profile)
-                    } label: {
-                        Label("编辑账号配置", systemImage: "pencil")
-                    }
-
-                    Button {
-                        let chooserURL = RemoteURLValidator.accountChooserURL(
-                            emailHint: profile.emailHint,
-                            continueURL: profile.effectiveStartURL
-                        )
-                        onRequestSecureSafari(chooserURL, false)
-                        dismiss()
-                    } label: {
-                        Label("在安全 Safari 中打开", systemImage: "safari")
-                    }
-
-                    Divider()
-
-                    Button {
-                        Task { @MainActor in
-                            await webManager.clearCaches(for: profile.id)
-                            UINotificationFeedbackGenerator().notificationOccurred(.success)
-                            statusBanner = "已清除「\(profile.displayName)」的磁盘与内存缓存"
-                        }
-                    } label: {
-                        Label("清除缓存（保留登录）", systemImage: "sparkles")
-                    }
-
-                    Button(role: .destructive) {
-                        profilePendingSignOut = profile
-                    } label: {
-                        Label("清除会话（退出登录）", systemImage: "rectangle.portrait.and.arrow.right")
-                    }
-
-                    Button(role: .destructive) {
-                        profilePendingDeletion = profile
-                    } label: {
-                        Label("删除账号容器", systemImage: "trash")
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
-                        .foregroundStyle(palette.secondaryText)
-                        .frame(width: 30, height: 30)
-                }
-                .accessibilityLabel("管理 \(profile.displayName)")
-            }
-        }
-        .padding(.vertical, 3)
-    }
-
-    private var addAccountSection: some View {
-        Section {
-            Button {
-                editorMode = .create
-            } label: {
-                Label("添加账号容器", systemImage: "plus.circle.fill")
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(palette.accent)
-            }
-        }
-    }
-
-    private var googleChooserSection: some View {
-        Section {
-            Button {
-                onRequestSecureSafari(nil, true)
-                dismiss()
-            } label: {
-                HStack(spacing: 12) {
-                    Image(systemName: "safari.fill")
-                        .font(.title3)
-                        .foregroundStyle(palette.accent)
-                        .frame(width: 32)
-
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Google 官方账号选择器 (安全 Safari 模式)")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(palette.primaryText)
-                        Text("使用原生 SFSafariViewController 打开 accounts.google.com/AccountChooser，完整支持 Passkey、Face ID 与企业 SSO。")
-                            .font(.caption)
-                            .foregroundStyle(palette.secondaryText)
-                    }
-
-                    Spacer()
-
-                    Image(systemName: "arrow.up.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(palette.secondaryText)
-                }
-                .padding(.vertical, 4)
-            }
-            .buttonStyle(.plain)
-        } header: {
-            Text("合规安全登录路径")
+    private func clearToast() {
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        withAnimation(.easeInOut(duration: 0.18)) {
+            statusBanner = nil
         }
     }
 

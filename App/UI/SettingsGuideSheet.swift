@@ -5,6 +5,7 @@ struct SettingsGuideSheet: View {
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webManager: WebContainerManager
     @Binding var chromeStyleRaw: String
+    @Binding var edgeToEdgeFullScreen: Bool
     @Binding var keepScreenAwake: Bool
     let onRequestSecureSafari: (URL) -> Void
 
@@ -94,6 +95,15 @@ struct SettingsGuideSheet: View {
             Picker("导航入口样式", selection: $chromeStyleRaw) {
                 ForEach(AppChromeStyle.allCases) { style in
                     Text(style.displayTitle).tag(style.rawValue)
+                }
+            }
+
+            Toggle(isOn: $edgeToEdgeFullScreen) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("真全面屏模式（内容延伸至顶部与底部）", systemImage: "arrow.up.left.and.arrow.down.right")
+                    Text("默认开启以充分利用全面屏；如遇网页顶部按钮靠近灵动岛，可关闭此项改为顶部安全区自动融色")
+                        .font(.caption)
+                        .foregroundStyle(palette.secondaryText)
                 }
             }
 
