@@ -219,9 +219,11 @@ final class WebContainerManager: NSObject, ObservableObject {
     @Published var signInBlockHint: SignInBlockHint?
     @Published var activeDialog: WebDialogRequest?
     @Published var downloadNotice: DownloadNotice?
+    @Published var previewFileURL: URL?
     @Published var shareFileURL: URL?
     @Published var safariRequest: SafariPresentationRequest?
     @Published private(set) var isDeletingProfileID: UUID?
+    @Published private(set) var isColdSwitchingProfileName: String?
 
     private let accountStore: AccountStore
     private var storeCache: [UUID: WKWebsiteDataStore] = [:]
@@ -268,6 +270,7 @@ final class WebContainerManager: NSObject, ObservableObject {
         }
 
         if let existingWebView = webViewPool[profile.id] {
+            isColdSwitchingProfileName = nil
             existingWebView.configuration.defaultWebpagePreferences.preferredContentMode =
                 Self.wkContentMode(for: profile.viewportPreference)
             activeWebView = existingWebView
@@ -277,6 +280,7 @@ final class WebContainerManager: NSObject, ObservableObject {
                 existingWebView.load(URLRequest(url: profile.resumeOrStartURL))
             }
         } else {
+            isColdSwitchingProfileName = profile.displayName
             let webView = makeWebView(for: profile)
             webViewPool[profile.id] = webView
             attachObservers(to: webView, for: profile.id)
@@ -295,10 +299,16 @@ final class WebContainerManager: NSObject, ObservableObject {
             )
             webView.load(URLRequest(url: profile.resumeOrStartURL))
         }
+    }
 
-        if profile.launchMode == .secureSafari {
-            openInSecureSafari(url: profile.resumeOrStartURL, useAccountChooser: true)
+    func ensureActiveWebViewHealthy() {
+        guard let webView = activeWebView,
+              webView.url == nil,
+              !webView.isLoading,
+              !snapshot.didHitCrashCircuitBreaker else {
+            return
         }
+        webView.load(URLRequest(url: accountStore.activeProfile.resumeOrStartURL))
     }
 
     func load(url: URL, in profileID: UUID? = nil) {
@@ -307,6 +317,11 @@ final class WebContainerManager: NSObject, ObservableObject {
             let targetProfile = accountStore.profiles.first(where: { $0.id == targetID })
                 ?? accountStore.activeProfile
             activateProfile(targetProfile)
+        }
+
+        if RemoteURLValidator.isCLIInteractiveHandoffURL(url) ||
+            (url.path != "/" && !url.path.isEmpty) {
+            accountStore.recordRecentLink(url)
         }
 
         snapshot.lastNavigationError = nil
@@ -413,6 +428,10 @@ final class WebContainerManager: NSObject, ObservableObject {
         downloadNotice = nil
     }
 
+    func clearPreviewFile() {
+        previewFileURL = nil
+    }
+
     func clearShareFile() {
         shareFileURL = nil
     }
@@ -459,6 +478,7 @@ final class WebContainerManager: NSObject, ObservableObject {
     /// Strict 5-step teardown + persisted pending deletion queue + WKWebsiteDataStore.remove(forIdentifier:).
     func deleteProfileAndDataStore(id profileID: UUID) async {
         guard accountStore.removeProfileMetadata(id: profileID) != nil else { return }
+        QuotaNotificationManager.cancelRefreshReminder(for: profileID)
         accountStore.enqueuePendingDataStoreDeletion(id: profileID)
 
         isDeletingProfileID = profileID
@@ -474,6 +494,7 @@ final class WebContainerManager: NSObject, ObservableObject {
             cancelAllPendingDialogs()
             signInBlockHint = nil
             dismissedSignInHintURL = nil
+            isColdSwitchingProfileName = nil
             activeWebView = nil
             activeProfileID = nil
         }
@@ -991,6 +1012,7 @@ extension WebContainerManager: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         guard webView === activeWebView, let profileID = profileID(for: webView) else { return }
+        isColdSwitchingProfileName = nil
         snapshot.lastNavigationError = nil
         snapshot.didHitCrashCircuitBreaker = false
         syncSnapshot(from: webView, for: profileID)
@@ -1008,6 +1030,7 @@ extension WebContainerManager: WKNavigationDelegate {
         }
 
         if webView === activeWebView {
+            isColdSwitchingProfileName = nil
             snapshot.lastNavigationError = nil
             syncSnapshot(from: webView, for: profileID)
             updateSignInBlockHint(for: webView, profileID: profileID)
@@ -1036,6 +1059,7 @@ extension WebContainerManager: WKNavigationDelegate {
         if shouldReload {
             webView.reload()
         } else if webView === activeWebView {
+            isColdSwitchingProfileName = nil
             snapshot.didHitCrashCircuitBreaker = true
             snapshot.isLoading = false
         }
@@ -1043,14 +1067,16 @@ extension WebContainerManager: WKNavigationDelegate {
 
     private func handleNavigationFailure(webView: WKWebView, error: Error) {
         let nsError = error as NSError
-        if nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled {
-            return
-        }
-        if nsError.domain == "WebKitErrorDomain" && nsError.code == 102 {
+        if (nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled) ||
+            (nsError.domain == "WebKitErrorDomain" && nsError.code == 102) {
+            if webView === activeWebView && !webView.isLoading {
+                isColdSwitchingProfileName = nil
+            }
             return
         }
 
         guard webView === activeWebView, let profileID = profileID(for: webView) else { return }
+        isColdSwitchingProfileName = nil
         snapshot.lastNavigationError = error.localizedDescription
         syncSnapshot(from: webView, for: profileID)
     }
@@ -1212,7 +1238,6 @@ extension WebContainerManager: WKDownloadDelegate {
             return
         }
         downloadNotice = DownloadNotice(status: .completed(filename: info.filename, fileURL: info.url))
-        shareFileURL = info.url
     }
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {

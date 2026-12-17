@@ -1,3 +1,5 @@
+import Foundation
+import WebKit
 import XCTest
 @testable import AntigravityMobile
 
@@ -406,6 +408,120 @@ final class WebContainerPolicyTests: XCTestCase {
         XCTAssertEqual(
             popupSession.evaluatePopupNavigation(for: jsURL, isMainFrame: true, activePopupHost: "github.com"),
             .cancel
+        )
+    }
+
+    @MainActor
+    func testColdSwitchIndicatorPreviewFileCleanupAndRecentLinkRecording() throws {
+        let token = UUID().uuidString
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("WebContainerPolicyTests-\(token)", isDirectory: true)
+        let suiteName = "com.antigravitymobile.tests.webcontainer.\(token)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        let storageURL = tempDir.appendingPathComponent("accounts.json")
+
+        defer {
+            UserDefaults.standard.removePersistentDomain(forName: suiteName)
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+
+        let store = AccountStore(storageURL: storageURL, userDefaults: defaults)
+        let primary = store.activeProfile
+        let legacySafariModeProfile = store.addProfile(
+            displayName: "副号",
+            emailHint: nil,
+            colorTag: .green,
+            startDestination: .remoteControl,
+            viewportPreference: .mobile,
+            launchMode: .secureSafari
+        )
+
+        let manager = WebContainerManager(accountStore: store, maxPoolSize: 2)
+        defer {
+            manager.handleMemoryWarning()
+            manager.activeWebView?.stopLoading()
+        }
+
+        XCTAssertNil(manager.isColdSwitchingProfileName)
+        XCTAssertNil(manager.previewFileURL)
+
+        // Cold activation sets isColdSwitchingProfileName to profile displayName.
+        manager.activateProfile(primary)
+        XCTAssertEqual(manager.isColdSwitchingProfileName, primary.displayName)
+        let primaryWebView = try XCTUnwrap(manager.activeWebView)
+        primaryWebView.stopLoading()
+
+        // didCommit clears isColdSwitchingProfileName.
+        manager.webView(primaryWebView, didCommit: nil)
+        XCTAssertNil(manager.isColdSwitchingProfileName)
+
+        // Cold activating a profile with legacy .secureSafari stays in embedded container (no Safari auto-open).
+        manager.activateProfile(legacySafariModeProfile)
+        XCTAssertEqual(manager.isColdSwitchingProfileName, legacySafariModeProfile.displayName)
+        XCTAssertNil(manager.safariRequest)
+        let secondaryWebView = try XCTUnwrap(manager.activeWebView)
+        secondaryWebView.stopLoading()
+
+        // Navigation error clears isColdSwitchingProfileName.
+        let offlineError = NSError(domain: NSURLErrorDomain, code: NSURLErrorNotConnectedToInternet)
+        manager.webView(secondaryWebView, didFailProvisionalNavigation: nil, withError: offlineError)
+        XCTAssertNil(manager.isColdSwitchingProfileName)
+
+        // Warm pooled switch back to primary clears isColdSwitchingProfileName immediately.
+        manager.activateProfile(primary)
+        XCTAssertNil(manager.isColdSwitchingProfileName)
+
+        // Crash circuit breaker trip (3rd crash within 30s) clears isColdSwitchingProfileName.
+        let thirdProfile = store.addProfile(
+            displayName: "测试号",
+            emailHint: nil,
+            colorTag: .red,
+            startDestination: .remoteControl,
+            viewportPreference: .mobile,
+            launchMode: .embeddedContainer
+        )
+        manager.activateProfile(thirdProfile)
+        XCTAssertEqual(manager.isColdSwitchingProfileName, thirdProfile.displayName)
+        let thirdWebView = try XCTUnwrap(manager.activeWebView)
+        thirdWebView.stopLoading()
+        manager.webViewWebContentProcessDidTerminate(thirdWebView)
+        manager.webViewWebContentProcessDidTerminate(thirdWebView)
+        manager.webViewWebContentProcessDidTerminate(thirdWebView)
+        thirdWebView.stopLoading()
+        XCTAssertTrue(manager.snapshot.didHitCrashCircuitBreaker)
+        XCTAssertNil(manager.isColdSwitchingProfileName)
+
+        // Evicted profile reloads cold again; didFinish clears isColdSwitchingProfileName.
+        manager.activateProfile(legacySafariModeProfile)
+        XCTAssertEqual(manager.isColdSwitchingProfileName, legacySafariModeProfile.displayName)
+        let reloadedSecondaryWebView = try XCTUnwrap(manager.activeWebView)
+        reloadedSecondaryWebView.stopLoading()
+        manager.webView(reloadedSecondaryWebView, didFinish: nil)
+        XCTAssertNil(manager.isColdSwitchingProfileName)
+
+        // previewFileURL and clearPreviewFile lifecycle.
+        let sampleFile = tempDir.appendingPathComponent("artifact.pdf")
+        manager.previewFileURL = sampleFile
+        XCTAssertEqual(manager.previewFileURL, sampleFile)
+        manager.clearPreviewFile()
+        XCTAssertNil(manager.previewFileURL)
+
+        // load(url:) records valid non-root Antigravity links and ignores root /.
+        let cliURL = try XCTUnwrap(URL(string: "https://antigravity.google.com/r/mac-mini?p=c%2F7"))
+        manager.load(url: RemoteEndpoint.dashboardURL)
+        XCTAssertTrue(store.recentCLILinks.isEmpty)
+        manager.load(url: cliURL)
+        manager.activeWebView?.stopLoading()
+        XCTAssertEqual(store.recentCLILinks, [cliURL])
+
+        // Foreground health recovery runs safely without crashing.
+        manager.ensureActiveWebViewHealthy()
+        manager.activeWebView?.stopLoading()
+
+        // Notification identifier helper format check.
+        XCTAssertEqual(
+            QuotaNotificationManager.notificationIdentifier(for: primary.id),
+            "antigravity.quota.reset.\(primary.id.uuidString)"
         )
     }
 }

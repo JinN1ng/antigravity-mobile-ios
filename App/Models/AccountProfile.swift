@@ -12,12 +12,12 @@ enum AccountColorTag: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .blue: return "Blue"
-        case .green: return "Green"
-        case .red: return "Coral"
-        case .yellow: return "Amber"
-        case .purple: return "Violet"
-        case .teal: return "Teal"
+        case .blue: return "蓝"
+        case .green: return "绿"
+        case .red: return "珊瑚"
+        case .yellow: return "琥珀"
+        case .purple: return "紫"
+        case .teal: return "青"
         }
     }
 
@@ -52,8 +52,8 @@ enum ViewportPreference: String, Codable, CaseIterable, Identifiable, Sendable {
 
     var displayName: String {
         switch self {
-        case .mobile: return "Mobile View"
-        case .desktop: return "Desktop View"
+        case .mobile: return "移动视图"
+        case .desktop: return "桌面视图"
         }
     }
 
@@ -281,7 +281,8 @@ struct AccountProfile: Identifiable, Codable, Hashable, Sendable {
         colorTag = try container.decode(AccountColorTag.self, forKey: .colorTag)
         startDestination = try container.decode(RemoteDestination.self, forKey: .startDestination)
         viewportPreference = try container.decode(ViewportPreference.self, forKey: .viewportPreference)
-        launchMode = try container.decode(AccountLaunchMode.self, forKey: .launchMode)
+        launchMode = try container.decodeIfPresent(AccountLaunchMode.self, forKey: .launchMode)
+            ?? .embeddedContainer
         lastURL = try container.decodeIfPresent(URL.self, forKey: .lastURL)
         bookmarks = try container.decodeIfPresent([RemoteBookmark].self, forKey: .bookmarks) ?? []
         createdAt = try container.decode(Date.self, forKey: .createdAt)
@@ -310,7 +311,7 @@ struct AccountProfile: Identifiable, Codable, Hashable, Sendable {
 
     static func makeDefaultPersonal() -> AccountProfile {
         AccountProfile(
-            displayName: "Personal",
+            displayName: "主号",
             emailHint: nil,
             colorTag: .blue,
             startDestination: .remoteControl,

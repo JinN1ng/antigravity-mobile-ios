@@ -19,12 +19,12 @@ struct AccountSwitcherSheet: View {
 
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webManager: WebContainerManager
-    @Binding var keepScreenAwake: Bool
+    @Binding var chromeStyleRaw: String
     @Binding var showQuotaBadge: Bool
+    @Binding var keepScreenAwake: Bool
+    @Binding var quotaReminderEnabled: Bool
     let onRequestSecureSafari: (URL?, Bool) -> Void
-    let onActivateProfileAfterDismiss: (AccountProfile) -> Void
     let onRequestQuickJump: () -> Void
-    let onRequestSettings: () -> Void
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -68,17 +68,24 @@ struct AccountSwitcherSheet: View {
                 }
 
                 accountsSection
-                quotaSection
                 quickActionsSection
+                quotaSection
             }
             .listStyle(.insetGrouped)
             .navigationTitle("账号")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button {
-                        onRequestSettings()
-                        dismiss()
+                    NavigationLink {
+                        SettingsGuideSheet(
+                            accountStore: accountStore,
+                            webManager: webManager,
+                            chromeStyleRaw: $chromeStyleRaw,
+                            showQuotaBadge: $showQuotaBadge,
+                            keepScreenAwake: $keepScreenAwake,
+                            quotaReminderEnabled: $quotaReminderEnabled,
+                            isPushed: true
+                        )
                     } label: {
                         Image(systemName: "gearshape")
                             .font(.body)
@@ -172,6 +179,10 @@ struct AccountSwitcherSheet: View {
                         .tint(palette.accent)
                     }
             }
+            .onMove { source, destination in
+                accountStore.moveProfiles(fromOffsets: source, toOffset: destination)
+                UISelectionFeedbackGenerator().selectionChanged()
+            }
 
             Button {
                 editorMode = .create
@@ -179,7 +190,7 @@ struct AccountSwitcherSheet: View {
                 Label("添加账号", systemImage: "plus.circle.fill")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(palette.accent)
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 1)
             }
         }
     }
@@ -188,21 +199,21 @@ struct AccountSwitcherSheet: View {
         let isActive = profile.id == accountStore.activeProfileID
         let isDeleting = webManager.isDeletingProfileID == profile.id
 
-        return HStack(spacing: 12) {
+        return HStack(spacing: 11) {
             Button {
                 activate(profile)
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: 11) {
                     ZStack {
                         Circle()
                             .fill(profile.colorTag.color(for: colorScheme))
-                            .frame(width: 36, height: 36)
+                            .frame(width: 32, height: 32)
                         Text(profile.initials)
-                            .font(.subheadline.bold())
+                            .font(.footnote.bold())
                             .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
                     }
 
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(profile.displayName)
                             .font(.body.weight(isActive ? .semibold : .regular))
                             .foregroundStyle(palette.primaryText)
@@ -210,6 +221,8 @@ struct AccountSwitcherSheet: View {
 
                         TimelineView(.periodic(from: .now, by: 60)) { context in
                             let now = max(context.date, Date())
+                            let pillColors = semanticQuotaPillColors(for: profile.quotaTracker, at: now)
+
                             HStack(spacing: 6) {
                                 if let hint = profile.emailHint, !hint.isEmpty {
                                     Text(hint)
@@ -220,13 +233,10 @@ struct AccountSwitcherSheet: View {
 
                                 Text(profile.quotaTracker.compactBadgeText(at: now))
                                     .font(.caption2.weight(.medium).monospacedDigit())
-                                    .foregroundStyle(isActive ? palette.tonalHighlightText : palette.secondaryText)
+                                    .foregroundStyle(pillColors.text)
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(
-                                        isActive ? palette.tonalHighlight : palette.secondarySurface,
-                                        in: Capsule()
-                                    )
+                                    .background(pillColors.background, in: Capsule())
                                     .lineLimit(1)
                             }
                         }
@@ -272,212 +282,12 @@ struct AccountSwitcherSheet: View {
                     Image(systemName: "ellipsis.circle")
                         .font(.title3)
                         .foregroundStyle(palette.secondaryText)
-                        .frame(width: 30, height: 30)
+                        .frame(width: 28, height: 28)
                 }
                 .accessibilityLabel("管理 \(profile.displayName)")
             }
         }
-        .padding(.vertical, 2)
-    }
-
-    private var quotaSection: some View {
-        let tracker = activeProfile.quotaTracker
-
-        return Section("当前额度") {
-            Toggle(isOn: $showQuotaBadge) {
-                Label("额度悬浮", systemImage: "chart.bar")
-            }
-
-            TimelineView(.periodic(from: .now, by: 60)) { context in
-                let now = max(context.date, Date())
-                let effectivePercent = tracker.effectiveRemainingPercent(at: now)
-                let countdown = tracker.formattedCountdown(at: now)
-
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 6) {
-                        if let pct = effectivePercent {
-                            Text("\(pct)%")
-                                .font(.subheadline.weight(.semibold).monospacedDigit())
-                                .foregroundStyle(palette.primaryText)
-                                .lineLimit(1)
-
-                            Text(tracker.planTier.shortLabel)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(palette.secondaryText)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(palette.secondarySurface, in: Capsule())
-                                .overlay(
-                                    Capsule()
-                                        .strokeBorder(palette.outline, lineWidth: 0.5)
-                                )
-                                .lineLimit(1)
-
-                            if let countdown {
-                                Text("\(countdown) 后刷新")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(palette.secondaryText)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            }
-                        } else {
-                            Text(tracker.planTier.shortLabel)
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(palette.primaryText)
-                                .lineLimit(1)
-
-                            if let countdown {
-                                Text("\(countdown) 后刷新")
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(palette.secondaryText)
-                                    .lineLimit(1)
-                                    .minimumScaleFactor(0.85)
-                            } else {
-                                Text("未记录")
-                                    .font(.caption)
-                                    .foregroundStyle(palette.secondaryText)
-                                    .lineLimit(1)
-                            }
-                        }
-
-                        Spacer(minLength: 4)
-
-                        if tracker.planTier.supportsFiveHourWindow {
-                            if countdown != nil {
-                                Button {
-                                    resetQuotaToFull()
-                                } label: {
-                                    Text("重置")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(palette.accent)
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 4)
-                                        .background(palette.secondarySurface, in: Capsule())
-                                        .overlay(
-                                            Capsule()
-                                                .strokeBorder(palette.outline, lineWidth: 0.5)
-                                        )
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("重置额度为 100%")
-                            }
-
-                            Button {
-                                startFiveHourCountdown()
-                            } label: {
-                                Label(countdown == nil ? "5h 计时" : "重设 5h", systemImage: "timer")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(countdown != nil ? palette.tonalHighlightText : palette.accent)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        countdown != nil ? palette.tonalHighlight : palette.secondarySurface,
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(
-                                                countdown != nil ? palette.accent.opacity(0.45) : palette.outline,
-                                                lineWidth: 0.5
-                                            )
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    GeometryReader { proxy in
-                        let fraction = quotaBarFraction(for: effectivePercent)
-                        let fillWidth = proxy.size.width * fraction
-
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(
-                                    colorScheme == .dark
-                                        ? Color.white.opacity(0.10)
-                                        : Color.black.opacity(0.08)
-                                )
-
-                            if fillWidth > 0 {
-                                Capsule()
-                                    .fill(quotaBarGradient(for: effectivePercent))
-                                    .opacity(effectivePercent == nil ? 0.45 : 1.0)
-                                    .frame(width: max(fillWidth, 4))
-                            }
-                        }
-                        .clipShape(Capsule())
-                    }
-                    .frame(height: 4)
-                    .animation(.easeOut(duration: 0.25), value: effectivePercent)
-
-                    HStack(spacing: 6) {
-                        ForEach(AccountPlanTier.allCases) { tier in
-                            let isSelected = tracker.planTier == tier
-                            Button {
-                                updatePlanTier(tier)
-                            } label: {
-                                Text(tier.shortLabel)
-                                    .font(.caption.weight(isSelected ? .semibold : .medium))
-                                    .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.secondaryText)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        isSelected ? palette.tonalHighlight : palette.secondarySurface,
-                                        in: Capsule()
-                                    )
-                                    .overlay(
-                                        Capsule()
-                                            .strokeBorder(
-                                                isSelected ? palette.accent.opacity(0.45) : palette.outline,
-                                                lineWidth: 0.5
-                                            )
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        ForEach(Self.quotaPresets, id: \.self) { percent in
-                            let isSelected = effectivePercent == percent
-                            Button {
-                                updateRemainingPercent(percent)
-                            } label: {
-                                Text("\(percent)%")
-                                    .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
-                                    .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.primaryText)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        isSelected ? palette.tonalHighlight : palette.secondarySurface,
-                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                            .strokeBorder(
-                                                isSelected ? palette.accent.opacity(0.45) : palette.outline,
-                                                lineWidth: 0.5
-                                            )
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
-            }
-
-            if tracker.planTier != .workspace {
-                Button {
-                    onRequestSecureSafari(Self.googleOneCreditsURL, false)
-                    dismiss()
-                } label: {
-                    Label("查看官方 AI 额度", systemImage: "safari")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(palette.accent)
-                }
-            }
-        }
+        .padding(.vertical, 1)
     }
 
     private var quickActionsSection: some View {
@@ -521,18 +331,201 @@ struct AccountSwitcherSheet: View {
                     dismiss()
                 }
             }
-            .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+            .listRowInsets(EdgeInsets(top: 5, leading: 0, bottom: 5, trailing: 0))
             .listRowBackground(Color.clear)
 
             Button {
                 copyCurrentPageURL()
             } label: {
                 Label("复制当前链接", systemImage: "doc.on.doc")
+                    .font(.subheadline)
                     .foregroundStyle(palette.primaryText)
             }
+        }
+    }
 
-            Toggle(isOn: $keepScreenAwake) {
-                Label("保持屏幕常亮", systemImage: "sun.max")
+    private var quotaSection: some View {
+        let tracker = activeProfile.quotaTracker
+
+        return Section("当前额度") {
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                let now = max(context.date, Date())
+                let effectivePercent = tracker.effectiveRemainingPercent(at: now)
+                let countdown = tracker.formattedCountdown(at: now)
+                let coralText = colorScheme == .dark ? Color(hex: "#F2B8B5") : Color(hex: "#B3261E")
+                let coralBg = coralText.opacity(colorScheme == .dark ? 0.18 : 0.12)
+
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 6) {
+                        if let pct = effectivePercent {
+                            Text("\(pct)%")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(palette.primaryText)
+                                .lineLimit(1)
+
+                            Text(tracker.planTier.shortLabel)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(palette.secondaryText)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(palette.secondarySurface, in: Capsule())
+                                .overlay(
+                                    Capsule()
+                                        .strokeBorder(palette.outline, lineWidth: 0.5)
+                                )
+                                .lineLimit(1)
+
+                            if let countdown {
+                                Text("\(countdown) 后刷新")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(palette.secondaryText)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            }
+                        } else {
+                            Text(tracker.planTier.shortLabel)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(palette.primaryText)
+                                .lineLimit(1)
+
+                            if let countdown {
+                                Text("\(countdown) 后刷新")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(palette.secondaryText)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.8)
+                            } else {
+                                Text("未记录")
+                                    .font(.caption)
+                                    .foregroundStyle(palette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        if tracker.planTier.supportsFiveHourWindow {
+                            if countdown != nil {
+                                Button {
+                                    resetQuotaToFull()
+                                } label: {
+                                    Text("重置 100%")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(palette.accent)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(palette.secondarySurface, in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(palette.outline, lineWidth: 0.5)
+                                        )
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("重置额度为 100%")
+
+                                Button {
+                                    restartFiveHourCountdown()
+                                } label: {
+                                    Text("重设 5h")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(palette.tonalHighlightText)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(palette.tonalHighlight, in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(palette.accent.opacity(0.45), lineWidth: 0.5)
+                                        )
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("重新开始 5 小时刷新计时")
+                            } else {
+                                Button {
+                                    markDepletedAndStartFiveHourCountdown()
+                                } label: {
+                                    Label("已耗尽 · 5h", systemImage: "timer")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(coralText)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 4)
+                                        .background(coralBg, in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(coralText.opacity(0.35), lineWidth: 0.5)
+                                        )
+                                        .lineLimit(1)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("标记已耗尽并开始 5 小时刷新计时")
+                            }
+                        }
+                    }
+
+                    GeometryReader { proxy in
+                        let fraction = quotaBarFraction(for: effectivePercent)
+                        let fillWidth = proxy.size.width * fraction
+
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(
+                                    colorScheme == .dark
+                                        ? Color.white.opacity(0.10)
+                                        : Color.black.opacity(0.08)
+                                )
+
+                            if fillWidth > 0 {
+                                Capsule()
+                                    .fill(quotaBarGradient(for: effectivePercent))
+                                    .opacity(effectivePercent == nil ? 0.45 : 1.0)
+                                    .frame(width: max(fillWidth, 4))
+                            }
+                        }
+                        .clipShape(Capsule())
+                    }
+                    .frame(height: 4)
+                    .animation(.easeOut(duration: 0.25), value: effectivePercent)
+
+                    HStack(spacing: 6) {
+                        ForEach(Self.quotaPresets, id: \.self) { percent in
+                            let isSelected = effectivePercent == percent
+                            Button {
+                                updateRemainingPercent(percent)
+                            } label: {
+                                Text("\(percent)%")
+                                    .font(.caption.weight(isSelected ? .semibold : .medium).monospacedDigit())
+                                    .foregroundStyle(isSelected ? palette.tonalHighlightText : palette.primaryText)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        isSelected ? palette.tonalHighlight : palette.secondarySurface,
+                                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                            .strokeBorder(
+                                                isSelected ? palette.accent.opacity(0.45) : palette.outline,
+                                                lineWidth: 0.5
+                                            )
+                                    )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+
+            if tracker.planTier != .workspace {
+                Button {
+                    onRequestSecureSafari(Self.googleOneCreditsURL, false)
+                    dismiss()
+                } label: {
+                    Label("查看官方 AI 额度", systemImage: "safari")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(palette.accent)
+                }
             }
         }
     }
@@ -572,6 +565,35 @@ struct AccountSwitcherSheet: View {
         .accessibilityLabel(title)
     }
 
+    private func semanticQuotaPillColors(
+        for tracker: AccountQuotaTracker,
+        at now: Date
+    ) -> (text: Color, background: Color) {
+        let effectivePercent = tracker.effectiveRemainingPercent(at: now)
+        let isCoolingDown = tracker.formattedCountdown(at: now) != nil
+
+        if let pct = effectivePercent {
+            if pct < 20 {
+                let coral = colorScheme == .dark ? Color(hex: "#F2B8B5") : Color(hex: "#B3261E")
+                return (coral, coral.opacity(colorScheme == .dark ? 0.18 : 0.12))
+            }
+            if pct < 50 {
+                let amber = colorScheme == .dark ? Color(hex: "#FDD663") : Color(hex: "#B06000")
+                return (amber, amber.opacity(colorScheme == .dark ? 0.18 : 0.13))
+            }
+            let green = colorScheme == .dark ? Color(hex: "#6DD58C") : Color(hex: "#146C2E")
+            return (green, green.opacity(colorScheme == .dark ? 0.16 : 0.12))
+        }
+
+        if isCoolingDown {
+            let coral = colorScheme == .dark ? Color(hex: "#F2B8B5") : Color(hex: "#B3261E")
+            return (coral, coral.opacity(colorScheme == .dark ? 0.18 : 0.12))
+        }
+
+        let blue = palette.accent
+        return (blue, blue.opacity(colorScheme == .dark ? 0.18 : 0.12))
+    }
+
     private func quotaBarFraction(for percent: Int?) -> CGFloat {
         guard let percent else { return 1.0 }
         return CGFloat(min(max(percent, 0), 100)) / 100.0
@@ -593,52 +615,112 @@ struct AccountSwitcherSheet: View {
         return LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
     }
 
-    private func updatePlanTier(_ tier: AccountPlanTier) {
-        let now = Date()
-        var tracker = activeProfile.quotaTracker
-        if let target = tracker.resetTargetDate, target <= now {
-            tracker.remainingPercent = 100
-            tracker.resetTargetDate = nil
-        }
-        tracker.planTier = tier
-        if !tier.supportsFiveHourWindow {
-            tracker.resetTargetDate = nil
-        }
-        tracker.updatedAt = now
-        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
-        UISelectionFeedbackGenerator().selectionChanged()
-    }
-
     private func updateRemainingPercent(_ percent: Int) {
         let now = Date()
-        var tracker = activeProfile.quotaTracker
-        tracker.remainingPercent = percent
-        if percent >= 100 || (tracker.resetTargetDate.map { $0 <= now } ?? false) {
+        let profile = activeProfile
+        var tracker = profile.quotaTracker
+        var didExpire = false
+        if let target = tracker.resetTargetDate, target <= now {
             tracker.resetTargetDate = nil
+            didExpire = true
         }
+
+        tracker.remainingPercent = percent
+        var scheduledResetDate: Date?
+
+        if percent == 0 && tracker.planTier.supportsFiveHourWindow {
+            let resetDate = now.addingTimeInterval(5 * 3600)
+            tracker.resetTargetDate = resetDate
+            scheduledResetDate = resetDate
+        } else if percent >= 100 {
+            tracker.resetTargetDate = nil
+            QuotaNotificationManager.cancelRefreshReminder(for: profile.id)
+        } else if didExpire {
+            QuotaNotificationManager.cancelRefreshReminder(for: profile.id)
+        }
+
         tracker.updatedAt = now
-        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
+        accountStore.updateQuotaTracker(tracker, for: profile.id)
+
+        if let resetDate = scheduledResetDate, quotaReminderEnabled {
+            let profileID = profile.id
+            let profileName = profile.displayName
+            Task { @MainActor in
+                await QuotaNotificationManager.scheduleRefreshReminder(
+                    for: profileID,
+                    displayName: profileName,
+                    resetDate: resetDate
+                )
+            }
+        }
+
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
-    private func startFiveHourCountdown() {
+    private func markDepletedAndStartFiveHourCountdown() {
         let now = Date()
-        var tracker = activeProfile.quotaTracker
+        let profile = activeProfile
+        var tracker = profile.quotaTracker
+        guard tracker.planTier.supportsFiveHourWindow else { return }
+
+        let resetDate = now.addingTimeInterval(5 * 3600)
+        tracker.remainingPercent = 0
+        tracker.resetTargetDate = resetDate
+        tracker.updatedAt = now
+        accountStore.updateQuotaTracker(tracker, for: profile.id)
+
+        if quotaReminderEnabled {
+            let profileID = profile.id
+            let profileName = profile.displayName
+            Task { @MainActor in
+                await QuotaNotificationManager.scheduleRefreshReminder(
+                    for: profileID,
+                    displayName: profileName,
+                    resetDate: resetDate
+                )
+            }
+        }
+
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+    }
+
+    private func restartFiveHourCountdown() {
+        let now = Date()
+        let profile = activeProfile
+        var tracker = profile.quotaTracker
+        guard tracker.planTier.supportsFiveHourWindow else { return }
+
         if let target = tracker.resetTargetDate, target <= now {
             tracker.remainingPercent = 100
         }
-        tracker.resetTargetDate = now.addingTimeInterval(5 * 3600)
+        let resetDate = now.addingTimeInterval(5 * 3600)
+        tracker.resetTargetDate = resetDate
         tracker.updatedAt = now
-        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
+        accountStore.updateQuotaTracker(tracker, for: profile.id)
+
+        if quotaReminderEnabled {
+            let profileID = profile.id
+            let profileName = profile.displayName
+            Task { @MainActor in
+                await QuotaNotificationManager.scheduleRefreshReminder(
+                    for: profileID,
+                    displayName: profileName,
+                    resetDate: resetDate
+                )
+            }
+        }
+
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
     private func resetQuotaToFull() {
-        var tracker = activeProfile.quotaTracker
+        let profile = activeProfile
+        var tracker = profile.quotaTracker
         tracker.remainingPercent = 100
         tracker.resetTargetDate = nil
         tracker.updatedAt = Date()
-        accountStore.updateQuotaTracker(tracker, for: activeProfile.id)
+        accountStore.updateQuotaTracker(tracker, for: profile.id)
+        QuotaNotificationManager.cancelRefreshReminder(for: profile.id)
         UINotificationFeedbackGenerator().notificationOccurred(.success)
     }
 
@@ -646,6 +728,7 @@ struct AccountSwitcherSheet: View {
         if let rawClipboard = UIPasteboard.general.string,
            case .success(let validURL) = RemoteURLValidator.validateHandoffURL(rawClipboard) {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            accountStore.recordRecentLink(validURL)
             webManager.load(url: validURL)
             dismiss()
             return
@@ -690,11 +773,7 @@ struct AccountSwitcherSheet: View {
             UISelectionFeedbackGenerator().selectionChanged()
         }
         accountStore.selectProfile(id: profile.id)
-        if profile.launchMode == .secureSafari {
-            onActivateProfileAfterDismiss(profile)
-        } else {
-            webManager.activateProfile(profile)
-        }
+        webManager.activateProfile(profile)
         dismiss()
     }
 }

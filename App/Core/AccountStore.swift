@@ -10,16 +10,30 @@ struct PendingDataStoreDeletionPlan: Equatable, Sendable {
 final class AccountStore: ObservableObject {
     private static let activeProfileIDKey = "com.antigravitymobile.activeProfileID"
     private static let pendingDeletionStoreIDsKey = "com.antigravitymobile.pendingDeletionStoreIDs"
+    private static let recentCLILinksKey = "com.antigravitymobile.recentCLILinks"
+    private static let maxRecentCLILinks = 3
 
     @Published private(set) var profiles: [AccountProfile]
     @Published private(set) var activeProfileID: UUID
+    @Published private(set) var previousProfileID: UUID?
     @Published private(set) var pendingDeletionStoreIDs: [UUID]
+    @Published private(set) var recentCLILinks: [URL]
 
     private let storageURL: URL
     private let userDefaults: UserDefaults
 
     var activeProfile: AccountProfile {
         profiles.first(where: { $0.id == activeProfileID }) ?? profiles[0]
+    }
+
+    var quickSwitchTargetProfile: AccountProfile? {
+        guard profiles.count >= 2 else { return nil }
+        if let previousProfileID,
+           previousProfileID != activeProfileID,
+           let previous = profiles.first(where: { $0.id == previousProfileID }) {
+            return previous
+        }
+        return profiles.first(where: { $0.id != activeProfileID })
     }
 
     /// Injectable storageURL & userDefaults enable isolated XCTest execution.
@@ -48,6 +62,10 @@ final class AccountStore: ObservableObject {
             excluding: activeIDs
         )
         self.pendingDeletionStoreIDs = loadedPending.ids
+        self.previousProfileID = nil
+
+        let loadedRecentLinks = Self.loadRecentCLILinks(from: userDefaults)
+        self.recentCLILinks = loadedRecentLinks.urls
 
         if let storedIDString = userDefaults.string(forKey: Self.activeProfileIDKey),
            let storedID = UUID(uuidString: storedIDString),
@@ -64,13 +82,61 @@ final class AccountStore: ObservableObject {
         if loadedPending.needsRewrite {
             persistPendingDeletionStoreIDs()
         }
+        if loadedRecentLinks.needsRewrite {
+            persistRecentCLILinks()
+        }
     }
 
     func selectProfile(id: UUID) {
         guard profiles.contains(where: { $0.id == id }) else { return }
         guard activeProfileID != id else { return }
+        previousProfileID = activeProfileID
         activeProfileID = id
         userDefaults.set(id.uuidString, forKey: Self.activeProfileIDKey)
+    }
+
+    func moveProfiles(fromOffsets source: IndexSet, toOffset destination: Int) {
+        let validIndices = source.filter { $0 >= 0 && $0 < profiles.count }.sorted()
+        guard !validIndices.isEmpty else { return }
+
+        let clampedDestination = min(max(destination, 0), profiles.count)
+        let moving = validIndices.map { profiles[$0] }
+        for index in validIndices.reversed() {
+            profiles.remove(at: index)
+        }
+
+        let removedBeforeDestination = validIndices.filter { $0 < clampedDestination }.count
+        let insertionIndex = min(max(clampedDestination - removedBeforeDestination, 0), profiles.count)
+        profiles.insert(contentsOf: moving, at: insertionIndex)
+        persistProfiles()
+    }
+
+    func nextUnusedColorTag() -> AccountColorTag {
+        let usedTags = Set(profiles.map(\.colorTag))
+        if let unused = AccountColorTag.allCases.first(where: { !usedTags.contains($0) }) {
+            return unused
+        }
+        let all = AccountColorTag.allCases
+        return all[profiles.count % all.count]
+    }
+
+    func recordRecentLink(_ url: URL) {
+        guard let validated = Self.normalizedRecentLink(url) else { return }
+        var updated = recentCLILinks.filter { $0.absoluteString != validated.absoluteString }
+        updated.insert(validated, at: 0)
+        if updated.count > Self.maxRecentCLILinks {
+            updated = Array(updated.prefix(Self.maxRecentCLILinks))
+        }
+        guard updated != recentCLILinks else { return }
+        recentCLILinks = updated
+        persistRecentCLILinks()
+    }
+
+    func removeRecentLink(_ url: URL) {
+        let originalCount = recentCLILinks.count
+        recentCLILinks.removeAll { $0 == url || $0.absoluteString == url.absoluteString }
+        guard recentCLILinks.count != originalCount else { return }
+        persistRecentCLILinks()
     }
 
     @discardableResult
@@ -181,6 +247,11 @@ final class AccountStore: ObservableObject {
             activeProfileID = profiles[0].id
         }
 
+        if let prevID = previousProfileID,
+           prevID == id || prevID == activeProfileID || !profiles.contains(where: { $0.id == prevID }) {
+            previousProfileID = nil
+        }
+
         userDefaults.set(activeProfileID.uuidString, forKey: Self.activeProfileIDKey)
         persistProfiles()
         return removed
@@ -260,6 +331,55 @@ final class AccountStore: ObservableObject {
         }
 
         let needsRewrite = cleaned.map(\.uuidString) != rawStrings
+        return (cleaned, needsRewrite)
+    }
+
+    private func persistRecentCLILinks() {
+        if recentCLILinks.isEmpty {
+            userDefaults.removeObject(forKey: Self.recentCLILinksKey)
+        } else {
+            userDefaults.set(
+                recentCLILinks.map(\.absoluteString),
+                forKey: Self.recentCLILinksKey
+            )
+        }
+    }
+
+    private static func normalizedRecentLink(_ url: URL) -> URL? {
+        guard case .success(let validated) = RemoteURLValidator.validateHandoffURL(url.absoluteString) else {
+            return nil
+        }
+        let path = validated.path
+        guard !path.isEmpty,
+              path != "/",
+              validated.pathComponents.contains(where: { $0 != "/" }) else {
+            return nil
+        }
+        return validated
+    }
+
+    private static func loadRecentCLILinks(
+        from userDefaults: UserDefaults
+    ) -> (urls: [URL], needsRewrite: Bool) {
+        guard let rawStrings = userDefaults.stringArray(forKey: recentCLILinksKey) else {
+            return ([], false)
+        }
+
+        var seen = Set<String>()
+        var cleaned: [URL] = []
+        for raw in rawStrings {
+            guard let url = URL(string: raw),
+                  let validated = normalizedRecentLink(url),
+                  seen.insert(validated.absoluteString).inserted else {
+                continue
+            }
+            cleaned.append(validated)
+            if cleaned.count >= maxRecentCLILinks {
+                break
+            }
+        }
+
+        let needsRewrite = cleaned.map(\.absoluteString) != rawStrings
         return (cleaned, needsRewrite)
     }
 

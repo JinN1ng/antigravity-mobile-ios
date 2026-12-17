@@ -15,6 +15,7 @@ struct AccountEditorSheet: View {
     private let preservedStartDestination: RemoteDestination
     private let preservedViewportPreference: ViewportPreference
 
+    @MainActor
     init(
         accountStore: AccountStore,
         existingProfile: AccountProfile? = nil,
@@ -26,7 +27,7 @@ struct AccountEditorSheet: View {
 
         _displayName = State(initialValue: existingProfile?.displayName ?? "")
         _emailHint = State(initialValue: existingProfile?.emailHint ?? "")
-        _colorTag = State(initialValue: existingProfile?.colorTag ?? .blue)
+        _colorTag = State(initialValue: existingProfile?.colorTag ?? accountStore.nextUnusedColorTag())
         _planTier = State(initialValue: existingProfile?.quotaTracker.planTier ?? .ultra)
         self.preservedStartDestination = existingProfile?.startDestination ?? .remoteControl
         self.preservedViewportPreference = existingProfile?.viewportPreference ?? .mobile
@@ -191,13 +192,19 @@ struct AccountEditorSheet: View {
             updated.viewportPreference = preservedViewportPreference
             updated.launchMode = .embeddedContainer
             let now = Date()
+            var shouldCancelReminder = false
             if let target = updated.quotaTracker.resetTargetDate, target <= now {
                 updated.quotaTracker.remainingPercent = 100
                 updated.quotaTracker.resetTargetDate = nil
+                shouldCancelReminder = true
             }
             updated.quotaTracker.planTier = planTier
             if !planTier.supportsFiveHourWindow {
                 updated.quotaTracker.resetTargetDate = nil
+                shouldCancelReminder = true
+            }
+            if shouldCancelReminder {
+                QuotaNotificationManager.cancelRefreshReminder(for: updated.id)
             }
             updated.quotaTracker.updatedAt = now
             updated.updatedAt = now

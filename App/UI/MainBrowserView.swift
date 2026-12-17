@@ -28,12 +28,16 @@ struct MainBrowserView: View {
     private static let dockExpandedEdgeInset: CGFloat = 10
     private static let dockTapThreshold: CGFloat = 8
     private static let dockSwipeThreshold: CGFloat = 12
-    private static let dockSwipeMaxVerticalDelta: CGFloat = 28
+    private static let dockSwipeMaxVerticalDelta: CGFloat = 32
+    private static let dockMaxInwardPullOffset: CGFloat = 14
     private static let dockMinVerticalRatio: Double = 0.14
     private static let dockMaxVerticalRatio: Double = 0.82
     private static let dockDefaultVerticalRatio: Double = 0.72
     private static let dockAutoRetractDelayMs: Int = 3000
     private static let dockAutoDimDelayMs: Int = 2500
+    private static let dockLongPressDelayMs: Int = 350
+    private static let quickSwitchToastDurationMs: Int = 1500
+    private static let downloadToastAutoDismissMs: Int = 4000
 
     private struct FloatingControlSizeKey: PreferenceKey {
         static let defaultValue: CGSize = .zero
@@ -63,23 +67,30 @@ struct MainBrowserView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @AppStorage("antigravity.chromeStyle") private var chromeStyleRaw: String = AppChromeStyle.floatingOrb.rawValue
-    @AppStorage("antigravity.extendUnderStatusBar") private var extendUnderStatusBar: Bool = false
     @AppStorage("antigravity.showQuotaBadge") private var showQuotaBadge: Bool = true
     @AppStorage("antigravity.keepScreenAwake") private var keepScreenAwake: Bool = false
-    @AppStorage("antigravity.orbOnTrailing") private var orbOnTrailing: Bool = true
+    @AppStorage("antigravity.quotaReminderEnabled") private var quotaReminderEnabled: Bool = false
     @AppStorage("antigravity.orbVerticalRatio") private var orbVerticalRatio: Double = 0.72
 
     @State private var activeSheet: ActiveSheet?
     @State private var pendingAfterSheetDismiss: (() -> Void)?
     @State private var dialogPromptText: String = ""
     @State private var expandedCapsuleSize: CGSize = CGSize(width: 84, height: 44)
-    @State private var orbDragOffset: CGSize = .zero
+    @State private var orbDragVerticalOffset: CGFloat = 0
+    @State private var inwardPullProgress: CGFloat = 0
     @State private var isOrbPressed: Bool = false
     @State private var isOrbDragging: Bool = false
+    @State private var isVerticalDragging: Bool = false
     @State private var isOrbAwake: Bool = true
     @State private var isDockExpanded: Bool = false
+    @State private var isKeyboardVisible: Bool = false
+    @State private var didTriggerLongPress: Bool = false
     @State private var orbDimTask: Task<Void, Never>?
     @State private var dockRetractTask: Task<Void, Never>?
+    @State private var longPressTask: Task<Void, Never>?
+    @State private var quickSwitchToastName: String?
+    @State private var quickSwitchToastTask: Task<Void, Never>?
+    @State private var downloadToastDismissTask: Task<Void, Never>?
     @GestureState private var isOrbGestureActive: Bool = false
 
     private var chromeStyle: AppChromeStyle {
@@ -87,11 +98,7 @@ struct MainBrowserView: View {
     }
 
     private var isQuotaCapsuleExpanded: Bool {
-        showQuotaBadge && isDockExpanded
-    }
-
-    private var dockTransitionAnchor: UnitPoint {
-        orbOnTrailing ? .trailing : .leading
+        showQuotaBadge && isDockExpanded && !isKeyboardVisible
     }
 
     private var activeProfile: AccountProfile {
@@ -135,14 +142,6 @@ struct MainBrowserView: View {
         UIColor(backdropColor)
     }
 
-    private var isFullEdgeToEdgeActive: Bool {
-        chromeStyle == .floatingOrb && extendUnderStatusBar
-    }
-
-    private var webIgnoredSafeAreaEdges: Edge.Set {
-        isFullEdgeToEdgeActive ? [.top, .bottom] : .bottom
-    }
-
     private var safariBarTintUIColor: UIColor {
         UIColor(chromeColor)
     }
@@ -168,6 +167,17 @@ struct MainBrowserView: View {
             set: { isPresented in
                 if !isPresented, webManager.shareFileURL != nil {
                     webManager.clearShareFile()
+                }
+            }
+        )
+    }
+
+    private var previewPresentedBinding: Binding<Bool> {
+        Binding(
+            get: { webManager.previewFileURL != nil },
+            set: { isPresented in
+                if !isPresented, webManager.previewFileURL != nil {
+                    webManager.clearPreviewFile()
                 }
             }
         )
@@ -214,13 +224,13 @@ struct MainBrowserView: View {
                 navigationErrorBanner(message: errorText)
             }
 
-            ZStack(alignment: .bottom) {
+            ZStack(alignment: .top) {
                 WebContainerRepresentable(
                     webView: webManager.activeWebView,
                     backgroundColor: webCanvasUIColor,
                     systemColorScheme: systemColorScheme
                 )
-                .ignoresSafeArea(.container, edges: webIgnoredSafeAreaEdges)
+                .ignoresSafeArea(.container, edges: .bottom)
 
                 if chromeStyle == .floatingOrb && !webManager.snapshot.didHitCrashCircuitBreaker {
                     floatingAccountOrbLayer
@@ -230,12 +240,19 @@ struct MainBrowserView: View {
                     crashRecoveryOverlay
                 }
 
-                if let notice = webManager.downloadNotice {
-                    downloadToast(for: notice)
-                        .padding(.horizontal, 14)
-                        .padding(.bottom, 12)
-                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                VStack(spacing: 6) {
+                    if let switchedName = quickSwitchToastName {
+                        quickSwitchToast(displayName: switchedName)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+
+                    if let notice = webManager.downloadNotice {
+                        downloadToast(for: notice)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.top, 8)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay(alignment: .top) {
@@ -243,6 +260,14 @@ struct MainBrowserView: View {
                     slimLoadingProgressBar
                 }
             }
+            .overlay(alignment: .center) {
+                if let switchingName = webManager.isColdSwitchingProfileName,
+                   !webManager.snapshot.didHitCrashCircuitBreaker {
+                    coldSwitchingPill(for: switchingName)
+                        .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.15), value: webManager.isColdSwitchingProfileName)
         }
         .background(backdropColor.ignoresSafeArea())
         // Drive status-bar contrast from the live rendered page color; return nil when unsampled
@@ -255,52 +280,35 @@ struct MainBrowserView: View {
                 AccountSwitcherSheet(
                     accountStore: accountStore,
                     webManager: webManager,
-                    keepScreenAwake: $keepScreenAwake,
+                    chromeStyleRaw: $chromeStyleRaw,
                     showQuotaBadge: $showQuotaBadge,
+                    keepScreenAwake: $keepScreenAwake,
+                    quotaReminderEnabled: $quotaReminderEnabled,
                     onRequestSecureSafari: { url, useChooser in
                         pendingAfterSheetDismiss = {
                             webManager.openInSecureSafari(url: url, useAccountChooser: useChooser)
-                        }
-                    },
-                    onActivateProfileAfterDismiss: { profile in
-                        pendingAfterSheetDismiss = {
-                            webManager.activateProfile(profile)
                         }
                     },
                     onRequestQuickJump: {
                         pendingAfterSheetDismiss = {
                             activeSheet = .quickJump
                         }
-                    },
-                    onRequestSettings: {
-                        pendingAfterSheetDismiss = {
-                            activeSheet = .settings
-                        }
                     }
                 )
             case .quickJump:
                 QuickJumpSheet(
                     accountStore: accountStore,
-                    webManager: webManager,
-                    onRequestSecureSafari: { url in
-                        pendingAfterSheetDismiss = {
-                            webManager.openInSecureSafari(url: url, useAccountChooser: false)
-                        }
-                    }
+                    webManager: webManager
                 )
             case .settings:
                 SettingsGuideSheet(
                     accountStore: accountStore,
                     webManager: webManager,
                     chromeStyleRaw: $chromeStyleRaw,
-                    extendUnderStatusBar: $extendUnderStatusBar,
-                    keepScreenAwake: $keepScreenAwake,
                     showQuotaBadge: $showQuotaBadge,
-                    onRequestSecureSafari: { url in
-                        pendingAfterSheetDismiss = {
-                            webManager.openInSecureSafari(url: url, useAccountChooser: false)
-                        }
-                    }
+                    keepScreenAwake: $keepScreenAwake,
+                    quotaReminderEnabled: $quotaReminderEnabled,
+                    isPushed: false
                 )
             }
         }
@@ -361,18 +369,24 @@ struct MainBrowserView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            cancelLongPress()
             cancelOrbDim()
             cancelDockRetract()
+            cancelQuickSwitchToast()
+            cancelDownloadToastDismiss()
         }
         .onChange(of: keepScreenAwake) { _, newValue in
             syncIdleTimer(isActive: scenePhase == .active, keepAwake: newValue)
         }
         .onChange(of: scenePhase) { _, newPhase in
             syncIdleTimer(isActive: newPhase == .active, keepAwake: keepScreenAwake)
+            if newPhase == .active {
+                webManager.ensureActiveWebViewHealthy()
+            }
         }
         .onChange(of: accountStore.activeProfileID) { _, _ in
             collapseDock(animated: true)
-            if chromeStyle == .floatingOrb {
+            if chromeStyle == .floatingOrb && !isKeyboardVisible {
                 wakeOrb(autoDim: true)
             }
         }
@@ -380,22 +394,53 @@ struct MainBrowserView: View {
             if !newValue {
                 collapseDock(animated: true)
             }
-            if chromeStyle == .floatingOrb {
+            if chromeStyle == .floatingOrb && !isKeyboardVisible {
                 wakeOrb(autoDim: true)
             }
         }
         .onChange(of: activeSheet) { _, newSheet in
             if newSheet != nil {
                 collapseDock(animated: true)
+                cancelLongPress()
             }
         }
         .onChange(of: chromeStyleRaw) { _, _ in
             if chromeStyle != .floatingOrb {
                 collapseDock(animated: false)
+                cancelLongPress()
+            }
+        }
+        .onChange(of: webManager.downloadNotice) { _, newNotice in
+            handleDownloadNoticeChange(newNotice)
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)
+        ) { _ in
+            cancelLongPress()
+            isOrbPressed = false
+            isOrbDragging = false
+            isVerticalDragging = false
+            didTriggerLongPress = false
+            orbDragVerticalOffset = 0
+            inwardPullProgress = 0
+            collapseDock(animated: true)
+            withAnimation(.easeOut(duration: 0.18)) {
+                isKeyboardVisible = true
+            }
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)
+        ) { _ in
+            withAnimation(.easeInOut(duration: 0.22)) {
+                isKeyboardVisible = false
+            }
+            if chromeStyle == .floatingOrb {
+                wakeOrb(autoDim: true)
             }
         }
         .animation(.easeInOut(duration: 0.2), value: chromeStyleRaw)
         .animation(.easeInOut(duration: 0.2), value: webManager.downloadNotice?.id)
+        .animation(.easeInOut(duration: 0.2), value: quickSwitchToastName)
     }
 
     private var modalPresenterAnchors: some View {
@@ -433,6 +478,19 @@ struct MainBrowserView: View {
                         }
                     }
                 }
+
+            Color.clear
+                .sheet(
+                    isPresented: previewPresentedBinding,
+                    onDismiss: { webManager.clearPreviewFile() }
+                ) {
+                    if let fileURL = webManager.previewFileURL {
+                        QuickLookPreviewSheet(fileURL: fileURL) {
+                            webManager.clearPreviewFile()
+                        }
+                        .ignoresSafeArea()
+                    }
+                }
         }
         .allowsHitTesting(false)
     }
@@ -445,10 +503,10 @@ struct MainBrowserView: View {
 
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                activeSheet = .accountSwitcher
+                activeSheet = .settings
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 15, weight: .semibold))
+                Image(systemName: "gearshape")
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(palette.primaryText)
                     .frame(width: 30, height: 28)
                     .background(palette.elevatedSurface, in: Capsule())
@@ -459,7 +517,7 @@ struct MainBrowserView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("更多操作与账号")
+            .accessibilityLabel("设置")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
@@ -561,7 +619,6 @@ struct MainBrowserView: View {
             let halfWidth = controlWidth / 2
             let halfHeight = controlHeight / 2
 
-            let minX = min(edgeInset + halfWidth, width / 2)
             let maxX = max(width - edgeInset - halfWidth, width / 2)
             let verticalMargin: CGFloat = 12
             let rawMinY = max(halfHeight + verticalMargin, height * CGFloat(Self.dockMinVerticalRatio))
@@ -569,13 +626,13 @@ struct MainBrowserView: View {
             let safeMinY = min(rawMinY, height / 2)
             let safeMaxY = max(rawMaxY, height / 2)
             let clampedRatio = Self.clampedDockRatio(orbVerticalRatio)
-            let restX = orbOnTrailing ? maxX : minX
+            let restX = maxX
             let restY = min(max(height * CGFloat(clampedRatio), safeMinY), safeMaxY)
-            let dragEdgeMargin: CGFloat = isExpanded ? 4 : 0
-            let dragMinX = min(halfWidth + dragEdgeMargin, width / 2)
-            let dragMaxX = max(width - halfWidth - dragEdgeMargin, width / 2)
-            let currentX = min(max(restX + orbDragOffset.width, dragMinX), dragMaxX)
-            let currentY = min(max(restY + orbDragOffset.height, safeMinY), safeMaxY)
+            let expandedPushOffset: CGFloat = (isExpanded && inwardPullProgress < 0)
+                ? (-inwardPullProgress * Self.dockExpandedEdgeInset)
+                : 0
+            let currentX = min(restX + expandedPushOffset, max(width - halfWidth, width / 2))
+            let currentY = min(max(restY + orbDragVerticalOffset, safeMinY), safeMaxY)
 
             let orbGesture = DragGesture(
                 minimumDistance: 0,
@@ -585,82 +642,112 @@ struct MainBrowserView: View {
                 state = true
             }
             .onChanged { value in
+                guard !didTriggerLongPress else { return }
+
                 if !isOrbPressed {
                     isOrbPressed = true
+                    isVerticalDragging = false
                     wakeOrb(autoDim: false)
                     cancelDockRetract()
+                    startLongPressTimer()
                 }
-                let distance = hypot(value.translation.width, value.translation.height)
-                if isOrbDragging || distance > Self.dockTapThreshold {
-                    if !isOrbDragging {
-                        isOrbDragging = true
-                    }
-                    orbDragOffset = value.translation
-                }
-            }
-            .onEnded { value in
+
                 let dx = value.translation.width
                 let dy = value.translation.height
                 let distance = hypot(dx, dy)
+
+                if isOrbDragging || distance > Self.dockTapThreshold {
+                    cancelLongPress()
+                    if !isOrbDragging {
+                        isOrbDragging = true
+                    }
+
+                    if isVerticalDragging || abs(dy) >= abs(dx) {
+                        isVerticalDragging = true
+                        orbDragVerticalOffset = dy
+                        inwardPullProgress = 0
+                    } else {
+                        orbDragVerticalOffset = 0
+                        if !isExpanded && showQuotaBadge && dx < 0 {
+                            inwardPullProgress = min(max((-dx) / 36.0, 0), 1)
+                        } else if isExpanded && dx > 0 {
+                            inwardPullProgress = -min(max(dx / 36.0, 0), 1)
+                        } else {
+                            inwardPullProgress = 0
+                        }
+                    }
+                }
+            }
+            .onEnded { value in
+                cancelLongPress()
+                let wasLongPress = didTriggerLongPress
                 let wasDragging = isOrbDragging
-                let inwardDelta = orbOnTrailing ? -dx : dx
-                let outwardDelta = -inwardDelta
-                let finalX = restX + dx
-                let finalY = restY + dy
-                let crossedCenter = orbOnTrailing ? (finalX < width / 2) : (finalX >= width / 2)
+                let wasVertical = isVerticalDragging
+                let dx = value.translation.width
+                let dy = value.translation.height
+                let distance = hypot(dx, dy)
+
                 isOrbPressed = false
+                isOrbDragging = false
+                isVerticalDragging = false
+                didTriggerLongPress = false
+
+                if wasLongPress {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                        orbDragVerticalOffset = 0
+                        inwardPullProgress = 0
+                    }
+                    wakeOrb(autoDim: true)
+                    return
+                }
 
                 if !wasDragging && distance <= Self.dockTapThreshold {
-                    isOrbDragging = false
-                    orbDragOffset = .zero
-                    if !showQuotaBadge {
-                        openAccountSwitcherFromOrb()
-                    } else if !isDockExpanded {
-                        expandDockWithAutoRetract()
-                    } else {
-                        collapseDock(animated: true)
-                        openAccountSwitcherFromOrb()
-                    }
-                } else if showQuotaBadge && !isDockExpanded &&
-                            inwardDelta >= Self.dockSwipeThreshold &&
-                            abs(dy) < Self.dockSwipeMaxVerticalDelta &&
-                            inwardDelta >= abs(dy) &&
-                            !crossedCenter {
-                    isOrbDragging = false
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-                        orbDragOffset = .zero
-                        isDockExpanded = true
-                        isOrbAwake = true
-                    }
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    scheduleDockAutoRetract()
-                } else if isExpanded &&
-                            outwardDelta >= Self.dockSwipeThreshold &&
-                            abs(dy) < Self.dockSwipeMaxVerticalDelta &&
-                            outwardDelta >= abs(dy) {
-                    isOrbDragging = false
+                    orbDragVerticalOffset = 0
+                    inwardPullProgress = 0
+                    collapseDock(animated: true)
+                    openAccountSwitcherFromOrb()
+                } else if !wasVertical &&
+                            showQuotaBadge &&
+                            !isDockExpanded &&
+                            -dx >= Self.dockSwipeThreshold &&
+                            abs(dy) < Self.dockSwipeMaxVerticalDelta {
+                    expandDockWithAutoRetract()
+                } else if !wasVertical &&
+                            isExpanded &&
+                            dx >= Self.dockSwipeThreshold &&
+                            abs(dy) < Self.dockSwipeMaxVerticalDelta {
                     cancelDockRetract()
                     withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
-                        orbDragOffset = .zero
+                        orbDragVerticalOffset = 0
+                        inwardPullProgress = 0
+                        isDockExpanded = false
+                    }
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                    wakeOrb(autoDim: true)
+                } else if wasVertical {
+                    let finalY = min(max(restY + dy, safeMinY), safeMaxY)
+                    let nextRatio = height > 0
+                        ? Self.clampedDockRatio(Double(finalY / height))
+                        : Self.dockDefaultVerticalRatio
+                    cancelDockRetract()
+                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
+                        orbVerticalRatio = nextRatio
+                        orbDragVerticalOffset = 0
+                        inwardPullProgress = 0
                         isDockExpanded = false
                     }
                     UIImpactFeedbackGenerator(style: .soft).impactOccurred()
                     wakeOrb(autoDim: true)
                 } else {
-                    let snapToTrailing = finalX >= width / 2
-                    let nextRatio = height > 0
-                        ? Self.clampedDockRatio(Double(finalY / height))
-                        : Self.dockDefaultVerticalRatio
-                    isOrbDragging = false
-                    cancelDockRetract()
-                    withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
-                        orbOnTrailing = snapToTrailing
-                        orbVerticalRatio = nextRatio
-                        orbDragOffset = .zero
-                        isDockExpanded = false
+                    withAnimation(.spring(response: 0.30, dampingFraction: 0.82)) {
+                        orbDragVerticalOffset = 0
+                        inwardPullProgress = 0
                     }
-                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                    wakeOrb(autoDim: true)
+                    if isQuotaCapsuleExpanded {
+                        scheduleDockAutoRetract()
+                    } else {
+                        wakeOrb(autoDim: true)
+                    }
                 }
             }
 
@@ -669,7 +756,7 @@ struct MainBrowserView: View {
                     .frame(
                         width: controlWidth,
                         height: controlHeight,
-                        alignment: orbOnTrailing ? .trailing : .leading
+                        alignment: .trailing
                     )
                     .contentShape(Rectangle())
                     .scaleEffect(isOrbPressed && !isOrbDragging ? 0.94 : 1.0)
@@ -682,14 +769,12 @@ struct MainBrowserView: View {
                     .accessibilityLabel(
                         showQuotaBadge
                             ? "账号与额度把手，当前为 \(activeProfile.displayName)，\(activeProfile.quotaTracker.compactBadgeText())"
-                            : "账号与实用工具把手，当前为 \(activeProfile.displayName)"
+                            : "账号与快捷工具把手，当前为 \(activeProfile.displayName)"
                     )
                     .accessibilityHint(
-                        showQuotaBadge
-                            ? (isExpanded
-                               ? "轻点打开账号与额度面板，向外滑动收起"
-                               : "轻点或向内滑动展开额度，拖动可调整边缘位置")
-                            : "轻点打开账号与工具面板，拖动可调整边缘位置"
+                        accountStore.profiles.count >= 2
+                            ? "轻点打开账号面板，长按快速切换上一账号，向左轻拉查看额度，上下拖动调整位置"
+                            : "轻点打开账号面板，向左轻拉查看额度，上下拖动调整位置"
                     )
                     .accessibilityAction {
                         collapseDock(animated: true)
@@ -698,6 +783,9 @@ struct MainBrowserView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
         }
+        .opacity(isKeyboardVisible ? 0 : 1)
+        .allowsHitTesting(!isKeyboardVisible)
+        .accessibilityHidden(isKeyboardVisible)
         .onPreferenceChange(FloatingControlSizeKey.self) { newSize in
             guard newSize.width > 0 && newSize.height > 0 else { return }
             if abs(newSize.width - expandedCapsuleSize.width) > 0.5 ||
@@ -706,22 +794,32 @@ struct MainBrowserView: View {
             }
         }
         .onAppear {
-            wakeOrb(autoDim: true)
+            if !isKeyboardVisible {
+                wakeOrb(autoDim: true)
+            }
         }
         .onDisappear {
             isOrbPressed = false
             isOrbDragging = false
-            orbDragOffset = .zero
+            isVerticalDragging = false
+            didTriggerLongPress = false
+            orbDragVerticalOffset = 0
+            inwardPullProgress = 0
             isDockExpanded = false
+            cancelLongPress()
             cancelOrbDim()
             cancelDockRetract()
         }
         .onChange(of: isOrbGestureActive) { _, active in
-            if !active && (isOrbPressed || isOrbDragging) {
+            if !active && (isOrbPressed || isOrbDragging || didTriggerLongPress || orbDragVerticalOffset != 0 || inwardPullProgress != 0) {
+                cancelLongPress()
                 isOrbPressed = false
                 isOrbDragging = false
+                isVerticalDragging = false
+                didTriggerLongPress = false
                 withAnimation(.spring(response: 0.34, dampingFraction: 0.80)) {
-                    orbDragOffset = .zero
+                    orbDragVerticalOffset = 0
+                    inwardPullProgress = 0
                 }
                 if isQuotaCapsuleExpanded {
                     scheduleDockAutoRetract()
@@ -738,8 +836,8 @@ struct MainBrowserView: View {
             expandedQuotaCapsuleLabel
                 .transition(
                     .asymmetric(
-                        insertion: .scale(scale: 0.86, anchor: dockTransitionAnchor).combined(with: .opacity),
-                        removal: .scale(scale: 0.86, anchor: dockTransitionAnchor).combined(with: .opacity)
+                        insertion: .scale(scale: 0.86, anchor: .trailing).combined(with: .opacity),
+                        removal: .scale(scale: 0.86, anchor: .trailing).combined(with: .opacity)
                     )
                 )
         } else {
@@ -757,11 +855,13 @@ struct MainBrowserView: View {
             let fillFraction = quotaFillFraction(for: remainingPct)
             let barHeight: CGFloat = 24
             let filledHeight = barHeight * fillFraction
+            let pullStretch = max(inwardPullProgress, 0) * Self.dockMaxInwardPullOffset
+            let visualWidth = Self.dockTuckVisualWidth + pullStretch
             let handleShape = UnevenRoundedRectangle(
-                topLeadingRadius: orbOnTrailing ? 5 : 0,
-                bottomLeadingRadius: orbOnTrailing ? 5 : 0,
-                bottomTrailingRadius: orbOnTrailing ? 0 : 5,
-                topTrailingRadius: orbOnTrailing ? 0 : 5,
+                topLeadingRadius: 5,
+                bottomLeadingRadius: 5,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 0,
                 style: .continuous
             )
 
@@ -783,7 +883,7 @@ struct MainBrowserView: View {
                 .frame(width: 2.5, height: barHeight)
                 .clipShape(Capsule())
             }
-            .frame(width: Self.dockTuckVisualWidth, height: Self.dockTuckVisualHeight)
+            .frame(width: visualWidth, height: Self.dockTuckVisualHeight)
             .background(
                 effectiveColorScheme == .dark
                     ? Color(hex: "#141418", opacity: 0.88)
@@ -802,13 +902,13 @@ struct MainBrowserView: View {
             .shadow(
                 color: Color.black.opacity(effectiveColorScheme == .dark ? 0.28 : 0.08),
                 radius: 3,
-                x: orbOnTrailing ? -1 : 1,
+                x: -1,
                 y: 0
             )
             .frame(
                 width: Self.dockTuckHitWidth,
                 height: Self.dockTuckHitHeight,
-                alignment: orbOnTrailing ? .trailing : .leading
+                alignment: .trailing
             )
             .contentShape(Rectangle())
         }
@@ -1092,8 +1192,10 @@ struct MainBrowserView: View {
                     .foregroundStyle(palette.primaryText)
                     .lineLimit(1)
                 Spacer(minLength: 4)
-                Button("分享") {
-                    webManager.shareFileURL = fileURL
+                Button("预览") {
+                    cancelDownloadToastDismiss()
+                    webManager.dismissDownloadNotice()
+                    webManager.previewFileURL = fileURL
                 }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(palette.accent)
@@ -1109,6 +1211,7 @@ struct MainBrowserView: View {
             }
 
             Button {
+                cancelDownloadToastDismiss()
                 webManager.dismissDownloadNotice()
             } label: {
                 Image(systemName: "xmark")
@@ -1128,6 +1231,65 @@ struct MainBrowserView: View {
         .shadow(color: Color.black.opacity(effectiveColorScheme == .dark ? 0.35 : 0.12), radius: 8, y: 3)
     }
 
+    private func quickSwitchToast(displayName: String) -> some View {
+        HStack(spacing: 7) {
+            Circle()
+                .fill(activeProfile.colorTag.color(for: effectiveColorScheme))
+                .frame(width: 7, height: 7)
+
+            Text("已切至 \(displayName)")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(palette.primaryText)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 8)
+        .background {
+            ZStack {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, effectiveColorScheme)
+                Capsule()
+                    .fill(palette.elevatedSurface.opacity(0.88))
+            }
+        }
+        .overlay(
+            Capsule()
+                .strokeBorder(palette.outline, lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(effectiveColorScheme == .dark ? 0.32 : 0.10), radius: 8, y: 3)
+        .allowsHitTesting(false)
+    }
+
+    private func coldSwitchingPill(for displayName: String) -> some View {
+        HStack(spacing: 8) {
+            ProgressView()
+                .controlSize(.small)
+                .tint(palette.accent)
+            Text("正在进入 \(displayName)...")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(palette.primaryText)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 9)
+        .background {
+            ZStack {
+                Capsule()
+                    .fill(.ultraThinMaterial)
+                    .environment(\.colorScheme, effectiveColorScheme)
+                Capsule()
+                    .fill(palette.elevatedSurface.opacity(0.86))
+            }
+        }
+        .overlay(
+            Capsule()
+                .strokeBorder(palette.outline, lineWidth: 0.75)
+        )
+        .shadow(color: Color.black.opacity(effectiveColorScheme == .dark ? 0.28 : 0.08), radius: 8, y: 2)
+        .allowsHitTesting(false)
+    }
+
     private static func clampedDockRatio(_ ratio: Double) -> Double {
         min(max(ratio, dockMinVerticalRatio), dockMaxVerticalRatio)
     }
@@ -1140,9 +1302,89 @@ struct MainBrowserView: View {
     }
 
     @MainActor
+    private func startLongPressTimer() {
+        cancelLongPress()
+        guard accountStore.profiles.count >= 2 else { return }
+        longPressTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Self.dockLongPressDelayMs))
+            guard !Task.isCancelled,
+                  isOrbPressed,
+                  !isOrbDragging,
+                  !didTriggerLongPress,
+                  !isKeyboardVisible,
+                  accountStore.profiles.count >= 2,
+                  let target = accountStore.quickSwitchTargetProfile else {
+                return
+            }
+            didTriggerLongPress = true
+            longPressTask = nil
+            collapseDock(animated: true)
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            accountStore.selectProfile(id: target.id)
+            webManager.activateProfile(target)
+            showQuickSwitchToast(for: target.displayName)
+        }
+    }
+
+    @MainActor
+    private func cancelLongPress() {
+        longPressTask?.cancel()
+        longPressTask = nil
+    }
+
+    @MainActor
+    private func showQuickSwitchToast(for displayName: String) {
+        cancelQuickSwitchToast()
+        withAnimation(.easeOut(duration: 0.18)) {
+            quickSwitchToastName = displayName
+        }
+        quickSwitchToastTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Self.quickSwitchToastDurationMs))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                quickSwitchToastName = nil
+            }
+            quickSwitchToastTask = nil
+        }
+    }
+
+    @MainActor
+    private func cancelQuickSwitchToast() {
+        quickSwitchToastTask?.cancel()
+        quickSwitchToastTask = nil
+    }
+
+    @MainActor
+    private func handleDownloadNoticeChange(_ notice: DownloadNotice?) {
+        cancelDownloadToastDismiss()
+        guard let notice else { return }
+        switch notice.status {
+        case .inProgress:
+            break
+        case .completed, .failed:
+            let noticeID = notice.id
+            downloadToastDismissTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(Self.downloadToastAutoDismissMs))
+                guard !Task.isCancelled, webManager.downloadNotice?.id == noticeID else { return }
+                webManager.dismissDownloadNotice()
+                downloadToastDismissTask = nil
+            }
+        }
+    }
+
+    @MainActor
+    private func cancelDownloadToastDismiss() {
+        downloadToastDismissTask?.cancel()
+        downloadToastDismissTask = nil
+    }
+
+    @MainActor
     private func expandDockWithAutoRetract() {
+        guard showQuotaBadge, !isKeyboardVisible else { return }
         cancelOrbDim()
         withAnimation(.spring(response: 0.30, dampingFraction: 0.80)) {
+            orbDragVerticalOffset = 0
+            inwardPullProgress = 0
             isDockExpanded = true
             isOrbAwake = true
         }

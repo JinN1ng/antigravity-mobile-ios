@@ -29,10 +29,10 @@ struct SettingsGuideSheet: View {
     @ObservedObject var accountStore: AccountStore
     @ObservedObject var webManager: WebContainerManager
     @Binding var chromeStyleRaw: String
-    @Binding var extendUnderStatusBar: Bool
-    @Binding var keepScreenAwake: Bool
     @Binding var showQuotaBadge: Bool
-    let onRequestSecureSafari: (URL) -> Void
+    @Binding var keepScreenAwake: Bool
+    @Binding var quotaReminderEnabled: Bool
+    var isPushed: Bool = false
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
@@ -40,9 +40,10 @@ struct SettingsGuideSheet: View {
 
     @State private var copiedCommandID: String?
     @State private var statusBanner: String?
-    @State private var confirmClearSession = false
+    @State private var statusBannerIsWarning = false
     @State private var isClearingCache = false
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var reminderAuthTask: Task<Void, Never>?
 
     private var palette: AntigravityPalette {
         AntigravityTheme.palette(for: colorScheme)
@@ -58,65 +59,66 @@ struct SettingsGuideSheet: View {
         return "v\(shortVersion) (\(buildNumber))"
     }
 
+    private var quotaReminderBinding: Binding<Bool> {
+        Binding(
+            get: { quotaReminderEnabled },
+            set: { newValue in
+                handleQuotaReminderToggle(newValue)
+            }
+        )
+    }
+
     var body: some View {
-        NavigationStack {
-            List {
-                if let statusBanner {
-                    Section {
-                        HStack(spacing: 10) {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(palette.successAccent)
-                            Text(statusBanner)
-                                .font(.footnote)
-                                .foregroundStyle(palette.primaryText)
-                            Spacer()
-                            Button {
-                                clearToast()
-                            } label: {
-                                Image(systemName: "xmark")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(palette.secondaryText)
-                            }
-                            .buttonStyle(.plain)
+        if isPushed {
+            settingsList
+        } else {
+            NavigationStack {
+                settingsList
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("完成") { dismiss() }
+                                .fontWeight(.semibold)
                         }
                     }
-                }
+            }
+        }
+    }
 
-                displaySection
-                currentAccountSection
-                moreSection
-                aboutSection
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle("设置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { dismiss() }
-                        .fontWeight(.semibold)
-                }
-            }
-            .confirmationDialog(
-                "退出「\(activeProfile.displayName)」？",
-                isPresented: $confirmClearSession,
-                titleVisibility: .visible
-            ) {
-                Button("退出登录", role: .destructive) {
-                    Task { @MainActor in
-                        isClearingCache = true
-                        await webManager.clearAllSiteData(for: activeProfile.id)
-                        isClearingCache = false
-                        showToast("已退出「\(activeProfile.displayName)」")
+    private var settingsList: some View {
+        List {
+            if let statusBanner {
+                Section {
+                    HStack(spacing: 10) {
+                        Image(systemName: statusBannerIsWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(statusBannerIsWarning ? palette.errorAccent : palette.successAccent)
+                        Text(statusBanner)
+                            .font(.footnote)
+                            .foregroundStyle(palette.primaryText)
+                        Spacer()
+                        Button {
+                            clearToast()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(palette.secondaryText)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("仅清除当前登录状态，账号配置保留。")
             }
-            .onDisappear {
-                toastDismissTask?.cancel()
-                toastDismissTask = nil
-            }
+
+            displaySection
+            reminderSection
+            cacheSection
+            moreSection
+            aboutSection
+        }
+        .listStyle(.insetGrouped)
+        .navigationTitle("设置")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear {
+            toastDismissTask?.cancel()
+            toastDismissTask = nil
         }
     }
 
@@ -131,29 +133,21 @@ struct SettingsGuideSheet: View {
             Toggle("额度悬浮显示", isOn: $showQuotaBadge)
 
             Toggle("保持屏幕常亮", isOn: $keepScreenAwake)
-
-            Toggle("顶部延伸至灵动岛", isOn: $extendUnderStatusBar)
         }
     }
 
-    private var currentAccountSection: some View {
-        Section("当前账号 · \(activeProfile.displayName)") {
-            Button {
-                let next = accountStore.toggleViewportPreference(for: activeProfile.id)
-                webManager.applyViewportPreference(next, for: activeProfile.id)
-                UISelectionFeedbackGenerator().selectionChanged()
-                showToast("已切换为\(next == .mobile ? "移动" : "桌面")视图")
-            } label: {
-                HStack {
-                    Label("视图模式", systemImage: activeProfile.viewportPreference.systemImage)
-                        .foregroundStyle(palette.primaryText)
-                    Spacer()
-                    Text(activeProfile.viewportPreference == .mobile ? "移动" : "桌面")
-                        .font(.subheadline)
-                        .foregroundStyle(palette.accent)
-                }
-            }
+    private var reminderSection: some View {
+        Section {
+            Toggle("5h 额度刷新提醒", isOn: quotaReminderBinding)
+        } header: {
+            Text("提醒")
+        } footer: {
+            Text("SideStore 独立安装稳定生效；LiveContainer 切换容器时可能受限。")
+        }
+    }
 
+    private var cacheSection: some View {
+        Section("缓存") {
             Button {
                 Task { @MainActor in
                     isClearingCache = true
@@ -193,20 +187,13 @@ struct SettingsGuideSheet: View {
                 }
             }
             .disabled(isClearingCache)
-
-            Button(role: .destructive) {
-                confirmClearSession = true
-            } label: {
-                Label("退出当前账号", systemImage: "rectangle.portrait.and.arrow.right")
-            }
-            .disabled(isClearingCache)
         }
     }
 
     private var moreSection: some View {
         Section("更多") {
             Button {
-                let target = webManager.snapshot.currentURL ?? activeProfile.effectiveStartURL
+                let target = webManager.snapshot.currentURL ?? activeProfile.resumeOrStartURL
                 openURL(target)
                 dismiss()
             } label: {
@@ -267,6 +254,40 @@ struct SettingsGuideSheet: View {
         }
     }
 
+    private func handleQuotaReminderToggle(_ enabled: Bool) {
+        reminderAuthTask?.cancel()
+        reminderAuthTask = nil
+
+        if enabled {
+            quotaReminderEnabled = true
+            reminderAuthTask = Task { @MainActor in
+                let ok = await QuotaNotificationManager.requestAuthorizationIfNeeded()
+                guard !Task.isCancelled else { return }
+                if ok {
+                    let now = Date()
+                    for profile in accountStore.profiles {
+                        if profile.quotaTracker.planTier.supportsFiveHourWindow,
+                           let resetDate = profile.quotaTracker.resetTargetDate,
+                           resetDate > now {
+                            await QuotaNotificationManager.scheduleRefreshReminder(
+                                for: profile.id,
+                                displayName: profile.displayName,
+                                resetDate: resetDate
+                            )
+                        }
+                    }
+                } else {
+                    quotaReminderEnabled = false
+                    showToast("未开启通知权限", isWarning: true)
+                }
+                reminderAuthTask = nil
+            }
+        } else {
+            quotaReminderEnabled = false
+            QuotaNotificationManager.cancelAllRefreshReminders()
+        }
+    }
+
     private func copyCommand(_ item: QuickCLICommand) {
         UIPasteboard.general.string = item.command
         UINotificationFeedbackGenerator().notificationOccurred(.success)
@@ -274,9 +295,10 @@ struct SettingsGuideSheet: View {
         showToast("已复制：\(item.command)")
     }
 
-    private func showToast(_ message: String) {
+    private func showToast(_ message: String, isWarning: Bool = false) {
         toastDismissTask?.cancel()
         withAnimation(.easeOut(duration: 0.18)) {
+            statusBannerIsWarning = isWarning
             statusBanner = message
         }
         toastDismissTask = Task { @MainActor in
@@ -284,6 +306,7 @@ struct SettingsGuideSheet: View {
             guard !Task.isCancelled else { return }
             withAnimation(.easeInOut(duration: 0.2)) {
                 statusBanner = nil
+                statusBannerIsWarning = false
             }
             toastDismissTask = nil
         }
@@ -294,6 +317,7 @@ struct SettingsGuideSheet: View {
         toastDismissTask = nil
         withAnimation(.easeInOut(duration: 0.18)) {
             statusBanner = nil
+            statusBannerIsWarning = false
         }
     }
 }

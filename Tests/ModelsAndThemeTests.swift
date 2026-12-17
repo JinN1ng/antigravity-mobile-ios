@@ -89,14 +89,14 @@ final class ModelsAndThemeTests: XCTestCase {
 
     func testAccountProfileHelpersAndDefaults() throws {
         let personal = AccountProfile.makeDefaultPersonal()
-        XCTAssertEqual(personal.displayName, "Personal")
+        XCTAssertEqual(personal.displayName, "主号")
         XCTAssertEqual(personal.colorTag, .blue)
         XCTAssertEqual(personal.startDestination, .remoteControl)
         XCTAssertEqual(personal.viewportPreference, .mobile)
         XCTAssertEqual(personal.launchMode, .embeddedContainer)
         XCTAssertEqual(personal.effectiveStartURL, RemoteEndpoint.dashboardURL)
         XCTAssertEqual(personal.resumeOrStartURL, RemoteEndpoint.dashboardURL)
-        XCTAssertEqual(personal.initials, "P")
+        XCTAssertEqual(personal.initials, "主")
 
         let customLast = try XCTUnwrap(URL(string: "https://antigravity.google.com/r/mac-mini"))
         let work = AccountProfile(
@@ -117,7 +117,15 @@ final class ModelsAndThemeTests: XCTestCase {
 
         XCTAssertEqual(ViewportPreference.mobile.toggled, .desktop)
         XCTAssertEqual(ViewportPreference.desktop.toggled, .mobile)
+        XCTAssertEqual(ViewportPreference.mobile.displayName, "移动视图")
+        XCTAssertEqual(ViewportPreference.desktop.displayName, "桌面视图")
         XCTAssertEqual(AccountColorTag.allCases.count, 6)
+        XCTAssertEqual(AccountColorTag.blue.displayName, "蓝")
+        XCTAssertEqual(AccountColorTag.green.displayName, "绿")
+        XCTAssertEqual(AccountColorTag.red.displayName, "珊瑚")
+        XCTAssertEqual(AccountColorTag.yellow.displayName, "琥珀")
+        XCTAssertEqual(AccountColorTag.purple.displayName, "紫")
+        XCTAssertEqual(AccountColorTag.teal.displayName, "青")
         XCTAssertEqual(AccountLaunchMode.allCases.count, 2)
     }
 
@@ -310,9 +318,10 @@ final class ModelsAndThemeTests: XCTestCase {
         XCTAssertEqual(decodedV3.quotaTracker.planTier, .pro)
         XCTAssertEqual(decodedV3.quotaTracker.remainingPercent, 75)
 
-        // Legacy v1/v2 payload without "quotaTracker" decodes cleanly with default tracker.
+        // Legacy payload without "quotaTracker" or "launchMode" decodes cleanly with defaults.
         var jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: v3Data) as? [String: Any])
         jsonObject.removeValue(forKey: "quotaTracker")
+        jsonObject.removeValue(forKey: "launchMode")
         let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
         let decodedLegacy = try decoder.decode(AccountProfile.self, from: legacyData)
 
@@ -321,6 +330,7 @@ final class ModelsAndThemeTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.emailHint, "legacy@example.com")
         XCTAssertEqual(decodedLegacy.colorTag, .purple)
         XCTAssertEqual(decodedLegacy.viewportPreference, .desktop)
+        XCTAssertEqual(decodedLegacy.launchMode, .embeddedContainer)
         XCTAssertEqual(decodedLegacy.lastURL, bookmarkURL)
         XCTAssertEqual(decodedLegacy.bookmarks.count, 1)
         XCTAssertEqual(decodedLegacy.quotaTracker, AccountQuotaTracker())
