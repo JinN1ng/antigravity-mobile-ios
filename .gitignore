@@ -1,0 +1,44 @@
+# XcodeGen-generated projects (project.yml is the single source of truth)
+*.xcodeproj/
+*.xcworkspace/
+
+# Xcode & Swift build outputs
+build/
+DerivedData/
+Payload/
+*.ipa
+*.ipa.sha256
+*.xcarchive/
+*.xcresult/
+*.dSYM.zip
+*.dSYM
+*.moved-aside
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+xcuserdata/
+*.xccheckout
+*.xcscmblueprint
+
+# Signing secrets & provisioning profiles (NEVER commit)
+*.p12
+*.cer
+*.pem
+*.key
+*.csr
+*.mobileprovision
+ExportOptions.plist
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
